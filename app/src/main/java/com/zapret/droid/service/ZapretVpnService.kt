@@ -36,7 +36,7 @@ class ZapretVpnService : VpnService() {
 
         @Volatile val logBuffer = ArrayDeque<String>(500)
         @Volatile var onStateChanged: ((Boolean) -> Unit)? = null
-        @Volatilevar onLogUpdate: ((String) -> Unit)? = null
+        @Volatile var onLogUpdate: ((String) -> Unit)? = null
 
         fun log(msg: String) {
             logBuffer.addLast(msg)
