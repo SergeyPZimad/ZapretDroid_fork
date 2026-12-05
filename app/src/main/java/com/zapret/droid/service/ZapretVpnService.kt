@@ -18,6 +18,7 @@ import kotlinx.coroutines.*
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.currentCoroutineContext
 
 class ZapretVpnService : VpnService() {
 
@@ -131,16 +132,17 @@ class ZapretVpnService : VpnService() {
         val buf = ByteArray(32768)
 
         val writeTun: (ByteArray) -> Unit = { packet ->
-            if (tunClosed) return@writeTun
-            try {
-                synchronized(outputStream) { outputStream.write(packet) }
-            } catch (e: Exception) {
-                if (!tunClosed) log("TUN write error: ${e.message}")
+            if (!tunClosed) {
+                try {
+                    synchronized(outputStream) { outputStream.write(packet) }
+                } catch (e: Exception) {
+                    if (!tunClosed) log("TUN write error: ${e.message}")
+                }
             }
         }
 
         log("TUN tunnel running")
-        while (coroutineContext.isActive) {
+        while (currentCoroutineContext().isActive) {
             val n = try {
                 runInterruptible(Dispatchers.IO) { inputStream.read(buf) }
             } catch (_: CancellationException) {
