@@ -17,6 +17,7 @@ import com.zapret.droid.strategies.StrategyPresets
 import kotlinx.coroutines.*
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import kotlinx.coroutines.runInterruptible
 
 class ZapretVpnService : VpnService() {
 
@@ -58,7 +59,7 @@ class ZapretVpnService : VpnService() {
     private var cleanupJob: Job? = null
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
-    @Volatile private var tunClosed = false
+    @Volatile private var tunClosed = true
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -139,13 +140,16 @@ class ZapretVpnService : VpnService() {
         }
 
         log("TUN tunnel running")
-        while (!tunnelJob!!.isCancelled) {
-            val n = withContext(Dispatchers.IO) {
-                try { inputStream.read(buf) } catch (_: Exception) { -1 }
+        while (isActive) {
+            val n = try {
+                runInterruptible(Dispatchers.IO) { inputStream.read(buf) }
+            } catch (_: CancellationException) {
+                break
+            } catch (_: Exception) {
+                -1
             }
             if (n <= 0) {
-                delay(1)
-                continue
+                break
             }
 
             val packet = buf.copyOf(n)
@@ -173,6 +177,7 @@ class ZapretVpnService : VpnService() {
                 }
             }
         }
+        log("TUN tunnel stopped")
     }
 
     private fun isTargetPort(port: Int, strategy: Strategy?): Boolean {
@@ -189,26 +194,26 @@ class ZapretVpnService : VpnService() {
         StrategyPresets.ALL.find { it.id == currentStrategyId }
 
     private fun stopVpn() {
-        if (tunClosed) return
+        if (!isRunning && vpnInterface == null) return
         tunClosed = true
         currentStrategyId = ""
         setRunning(false)
+        try { vpnInterface?.close() } catch (_: Exception) {}
+        vpnInterface = nul
         tunnelJob?.cancel()
         cleanupJob?.cancel()
         tcpHandler?.shutdown()
         udpHandler?.shutdown()
         scope.launch { telegramProxy?.stop() }
-        try { vpnInterface?.close() } catch (_: Exception) {}
-        vpnInterface = null
         log("ZapretDroid stopped")
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     override fun onDestroy() {
-        super.onDestroy()
-        stopVpn()
+        if (isRunning) stopVpn()
         scope.cancel()
+        super.onDestroy()
     }
 
     private fun createNotificationChannel() {
