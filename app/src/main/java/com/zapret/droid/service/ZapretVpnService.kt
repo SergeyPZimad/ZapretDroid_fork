@@ -34,7 +34,7 @@ class ZapretVpnService : VpnService() {
         @Volatile var currentStrategyId: String = ""
             private set
 
-        @Volatile val logBuffer = ArrayDeque<String>(500)
+        val logBuffer = ArrayDeque<String>(500)
         @Volatile var onStateChanged: ((Boolean) -> Unit)? = null
         @Volatile var onLogUpdate: ((String) -> Unit)? = null
 
@@ -131,7 +131,7 @@ class ZapretVpnService : VpnService() {
         val buf = ByteArray(32768)
 
         val writeTun: (ByteArray) -> Unit = { packet ->
-            if (tunClosed) return@let
+            if (tunClosed) return@writeTun
             try {
                 synchronized(outputStream) { outputStream.write(packet) }
             } catch (e: Exception) {
@@ -140,7 +140,7 @@ class ZapretVpnService : VpnService() {
         }
 
         log("TUN tunnel running")
-        while (isActive) {
+        while (coroutineContext.isActive) {
             val n = try {
                 runInterruptible(Dispatchers.IO) { inputStream.read(buf) }
             } catch (_: CancellationException) {
@@ -199,7 +199,7 @@ class ZapretVpnService : VpnService() {
         currentStrategyId = ""
         setRunning(false)
         try { vpnInterface?.close() } catch (_: Exception) {}
-        vpnInterface = nul
+        vpnInterface = null
         tunnelJob?.cancel()
         cleanupJob?.cancel()
         tcpHandler?.shutdown()
