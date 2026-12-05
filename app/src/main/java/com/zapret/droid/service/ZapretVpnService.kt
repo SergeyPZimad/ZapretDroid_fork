@@ -146,11 +146,14 @@ class ZapretVpnService : VpnService() {
             val n = try {
                 runInterruptible(Dispatchers.IO) { inputStream.read(buf) }
             } catch (_: CancellationException) {
+                log("TUN read cancelled: ${e.message}")
                 break
             } catch (_: Exception) {
+                log("TUN read error: ${e.javaClass.simpleName}: ${e.message}")
                 -1
             }
             if (n <= 0) {
+                log("TUN read returned $n, breaking (tunClosed=$tunClosed, pfd valid=${vpnInterface?.fileDescriptor?.valid})")
                 break
             }
 
