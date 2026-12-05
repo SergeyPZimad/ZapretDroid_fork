@@ -28,18 +28,25 @@ class ZapretVpnService : VpnService() {
         private const val CHANNEL_ID = "zapret_vpn"
         private const val NOTIFICATION_ID = 1
 
-        var isRunning = false
+        @Volatile var isRunning = false
             private set
-        var currentStrategyId: String = ""
+        @Volatile var currentStrategyId: String = ""
             private set
 
-        val logBuffer = ArrayDeque<String>(500)
-        var onLogUpdate: ((String) -> Unit)? = null
+        @Volatile val logBuffer = ArrayDeque<String>(500)
+        @Volatile var onStateChanged: ((Boolean) -> Unit)? = null
+        @Volatilevar onLogUpdate: ((String) -> Unit)? = null
 
         fun log(msg: String) {
             logBuffer.addLast(msg)
             if (logBuffer.size > 500) logBuffer.removeFirst()
             onLogUpdate?.invoke(msg)
+        }
+
+        private fun setRunning(value: Boolean) {
+            if (isRunning == value) return
+            isRunning = value
+            onStateChanged?.invoke(value)
         }
     }
 
@@ -91,7 +98,7 @@ class ZapretVpnService : VpnService() {
         }
 
         currentStrategyId = strategy.id
-        isRunning = true
+        setRunning(true)
 
         tcpHandler = TcpProxyHandler(this, strategy) { log(it) }
         udpHandler = UdpProxyHandler(this, strategy) { log(it) }
@@ -179,7 +186,8 @@ class ZapretVpnService : VpnService() {
         StrategyPresets.ALL.find { it.id == currentStrategyId }
 
     private fun stopVpn() {
-        isRunning = false
+        currentStrategyId = ""
+        setRunning(false)
         tunnelJob?.cancel()
         cleanupJob?.cancel()
         tcpHandler?.shutdown()
