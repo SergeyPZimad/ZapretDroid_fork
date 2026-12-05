@@ -29,6 +29,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvStatus: TextView
     private lateinit var switchTelegram: SwitchMaterial
     private lateinit var switchAutostart: SwitchMaterial
+    private lateinit var onlyYoutubeSwitch: SwitchMaterial
     private lateinit var rvStrategies: RecyclerView
     private lateinit var rvLogs: RecyclerView
     private lateinit var statusIndicator: View
@@ -54,6 +55,12 @@ class MainActivity : AppCompatActivity() {
         setupClickListeners()
         updateStatusUi()
 
+        onlyYoutubeSwitch.setOnCheckedChangeListener { _, isChecked ->
+            if(!ZapretVpnService.isRunning) {
+                prefs.edit().putBoolean("only_youtube", isChecked).apply()
+            }
+        }
+
        ZapretVpnService.onStateChanged = { running ->
            runOnUiThread { updateStatusUi() }
        }
@@ -75,6 +82,7 @@ class MainActivity : AppCompatActivity() {
         rvStrategies = findViewById(R.id.rvStrategies)
         rvLogs = findViewById(R.id.rvLogs)
         statusIndicator = findViewById(R.id.statusIndicator)
+        onlyYoutubeSwitch = findViewById(R.id.switchOnlyYoutube)
     }
 
     private fun loadPreferences() {
@@ -163,6 +171,7 @@ class MainActivity : AppCompatActivity() {
         )
         rvStrategies.alpha = if (running) 0.5f else 1.0f
         rvStrategies.isEnabled = !running
+        onlyYoutubeSwitch.isChecked = prefs.getBoolean("only_youtube", false)
         btnTelegramConnect.visibility = if (running && switchTelegram.isChecked)
             android.view.View.VISIBLE else android.view.View.GONE
     }
