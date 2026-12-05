@@ -58,6 +58,8 @@ class ZapretVpnService : VpnService() {
     private var cleanupJob: Job? = null
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
+    @Volatile private var tunClosed = false
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
@@ -128,10 +130,11 @@ class ZapretVpnService : VpnService() {
         val buf = ByteArray(32768)
 
         val writeTun: (ByteArray) -> Unit = { packet ->
+            if (tunClosed) return@let
             try {
                 synchronized(outputStream) { outputStream.write(packet) }
             } catch (e: Exception) {
-                log("TUN write error: ${e.message}")
+                if (!tunClosed) log("TUN write error: ${e.message}")
             }
         }
 
@@ -186,6 +189,8 @@ class ZapretVpnService : VpnService() {
         StrategyPresets.ALL.find { it.id == currentStrategyId }
 
     private fun stopVpn() {
+        if (tunClosed) return
+        tunClosed = true
         currentStrategyId = ""
         setRunning(false)
         tunnelJob?.cancel()
