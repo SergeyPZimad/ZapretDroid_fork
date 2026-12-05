@@ -54,6 +54,10 @@ class MainActivity : AppCompatActivity() {
         setupClickListeners()
         updateStatusUi()
 
+       ZapretVpnService.onStateChanged = { running ->
+           runOnUiThread { updateStatusUi() }
+       }
+        
         ZapretVpnService.onLogUpdate = { msg ->
             runOnUiThread {
                 logAdapter.addLog(msg)
@@ -141,7 +145,6 @@ class MainActivity : AppCompatActivity() {
             putExtra(ZapretVpnService.EXTRA_TELEGRAM_ENABLED, switchTelegram.isChecked)
         }
         startForegroundService(intent)
-        updateStatusUi()
     }
 
     private fun stopVpnService() {
@@ -149,7 +152,6 @@ class MainActivity : AppCompatActivity() {
             action = ZapretVpnService.ACTION_STOP
         }
         startService(intent)
-        updateStatusUi()
     }
 
     private fun updateStatusUi() {
@@ -184,6 +186,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        ZapretVpnService.onStateChanged = null
         ZapretVpnService.onLogUpdate = null
     }
 }
