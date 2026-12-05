@@ -56,8 +56,10 @@ class MainActivity : AppCompatActivity() {
         updateStatusUi()
 
         onlyYoutubeSwitch.setOnCheckedChangeListener { _, isChecked ->
-            if(!ZapretVpnService.isRunning) {
-                prefs.edit().putBoolean("only_youtube", isChecked).apply()
+            runOnUiThread {
+                if(!ZapretVpnService.isRunning) {
+                    prefs.edit().putBoolean("only_youtube", isChecked).apply()
+                }
             }
         }
 
