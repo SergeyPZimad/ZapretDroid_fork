@@ -56,10 +56,17 @@ class UdpProxyHandler(
 
     fun handlePacket(buf: ByteArray, writeTun: (ByteArray) -> Unit) {
         val ipHL = PacketUtils.parseIpHeaderLen(buf)
+        val dstPort = PacketUtils.parseUdpDstPort(buf, ipHL)
+    
+        // Порт не наш — отдаём пакет обратно в TUN как есть
+        if (!isTargetPort(dstPort)) {
+            writeTun(buf)
+            return
+        }
+    
         val srcIp = PacketUtils.parseIpSrc(buf)
         val dstIp = PacketUtils.parseIpDst(buf)
         val srcPort = PacketUtils.parseUdpSrcPort(buf, ipHL)
-        val dstPort = PacketUtils.parseUdpDstPort(buf, ipHL)
         val payload = PacketUtils.parseUdpPayload(buf, ipHL)
 
         val key = ConnectionKey(
