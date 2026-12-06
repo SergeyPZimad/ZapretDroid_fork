@@ -108,6 +108,10 @@ class UdpProxyHandler(
             }
         }
     }
+    
+    private fun isTargetPort(port: Int): Boolean {
+        return port in strategy.udpPorts || (port in 19294..19344) || (port in 50000..50100)
+    }
 
     private fun createSession(
         key: ConnectionKey,
