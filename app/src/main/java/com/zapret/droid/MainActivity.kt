@@ -92,6 +92,7 @@ class MainActivity : AppCompatActivity() {
         selectedStrategy = StrategyPresets.ALL.find { it.id == savedId } ?: StrategyPresets.GENERAL
         switchTelegram.isChecked = prefs.getBoolean("telegram_enabled", true)
         switchAutostart.isChecked = prefs.getBoolean("autostart", false)
+        ZapretVpnService.passthroughMode = prefs.getBoolean("passthrough_mode", false)
     }
 
     private fun setupStrategyList() {
