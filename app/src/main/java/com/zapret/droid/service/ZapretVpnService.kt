@@ -153,7 +153,8 @@ class ZapretVpnService : VpnService() {
                 -1
             }
             if (n <= 0) {
-                log("TUN read returned $n, breaking (tunClosed=$tunClosed, pfd valid=${vpnInterface?.fileDescriptor?.valid})")
+                val pfdValid = try { vpnInterface?.fileDescriptor?.valid() } catch (_: Exception) { null }
+                log("TUN read returned $n, breaking (tunClosed=$tunClosed, pfd valid=$pfdValid)")
                 break
             }
 
