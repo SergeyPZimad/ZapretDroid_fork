@@ -100,9 +100,10 @@ class ZapretVpnService : VpnService() {
             .setBlocking(true)
 
         if (onlyYoutube) {
-            try { builder.addAllowedApplication("com.google.android.youtube") } catch (_: Exception) {
-                // Exclude our own app from VPN to prevent loops
-                try { builder.addDisallowedApplication(packageName) } catch (_: Exception) {}
+            try { builder.addAllowedApplication("com.google.android.youtube") } catch (e: Exception) {
+                log("Failed only youtube ${e.message}")
+                stopSelf()
+                return
             }
         }
         else {
@@ -179,13 +180,13 @@ class ZapretVpnService : VpnService() {
             val packet = buf.copyOf(n)
     
             if (passthroughMode) {
-                writeTun(packet)
+                //writeTun(packet)
                 continue
             }
     
             val version = PacketUtils.parseIpVersion(packet)
             if (version != 4) {
-                writeTun(packet)
+                //writeTun(packet)
                 continue  // IPv6 not supported yet
             }
     
@@ -196,7 +197,7 @@ class ZapretVpnService : VpnService() {
             when (protocol) {
                 6  -> tcpHandler?.handlePacket(packet, writeTun) ?: writeTun(packet)
                 17 -> udpHandler?.handlePacket(packet, writeTun) ?: writeTun(packet)
-                else -> writeTun(packet)
+                //else -> writeTun(packet)
             }
         }
         log("TUN tunnel stopped")
