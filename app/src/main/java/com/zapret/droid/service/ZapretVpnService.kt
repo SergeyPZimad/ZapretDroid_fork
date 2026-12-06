@@ -35,6 +35,9 @@ class ZapretVpnService : VpnService() {
         @Volatile var currentStrategyId: String = ""
             private set
 
+        // Перехватывать трафик, но не прогонять через стратегии/handlers — возвращать пакеты в TUN как есть
+        @Volatile var passthroughMode: Boolean = false
+
         val logBuffer = ArrayDeque<String>(500)
         @Volatile var onStateChanged: ((Boolean) -> Unit)? = null
         @Volatile var onLogUpdate: ((String) -> Unit)? = null
@@ -115,6 +118,7 @@ class ZapretVpnService : VpnService() {
         log("ZapretDroid started — strategy: ${strategy.name}")
         log("TCP ports: ${strategy.tcpPorts.joinToString()}")
         log("UDP ports: ${strategy.udpPorts.joinToString()}")
+        if (passthroughMode) log("Passthrough mode enabled")
 
         tunnelJob = scope.launch { runTunnel() }
         cleanupJob = scope.launch {
@@ -159,6 +163,12 @@ class ZapretVpnService : VpnService() {
             }
 
             val packet = buf.copyOf(n)
+
+            if (passthroughMode) {
+                writeTun(packet)
+                continue
+            }
+
             val version = PacketUtils.parseIpVersion(packet)
             if (version != 4) continue  // IPv6 not supported yet
 
