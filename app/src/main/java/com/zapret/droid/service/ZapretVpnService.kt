@@ -145,10 +145,10 @@ class ZapretVpnService : VpnService() {
         while (currentCoroutineContext().isActive) {
             val n = try {
                 runInterruptible(Dispatchers.IO) { inputStream.read(buf) }
-            } catch (_: CancellationException) {
-                log("TUN read cancelled: ${e.message}")
+            } catch (ce: CancellationException) {
+                log("TUN read cancelled: ${ce.message}")
                 break
-            } catch (_: Exception) {
+            } catch (e: Exception) {
                 log("TUN read error: ${e.javaClass.simpleName}: ${e.message}")
                 -1
             }
