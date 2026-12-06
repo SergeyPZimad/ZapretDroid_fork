@@ -47,14 +47,21 @@ class TcpProxyHandler(
         writeTun: (ByteArray) -> Unit
     ) {
         val ipHL = PacketUtils.parseIpHeaderLen(buf)
+        val dstPort = PacketUtils.parseTcpDstPort(buf, ipHL)
+    
+        // Порт не наш — отдаём пакет обратно в TUN как есть
+        if (dstPort !in strategy.tcpPorts) {
+            writeTun(buf)
+            return
+        }
+    
         val srcIp = PacketUtils.parseIpSrc(buf)
         val dstIp = PacketUtils.parseIpDst(buf)
         val srcPort = PacketUtils.parseTcpSrcPort(buf, ipHL)
-        val dstPort = PacketUtils.parseTcpDstPort(buf, ipHL)
         val seq = PacketUtils.parseTcpSeq(buf, ipHL)
         val flags = PacketUtils.parseTcpFlags(buf, ipHL)
         val payload = PacketUtils.parseTcpPayload(buf, ipHL)
-
+    
         val key = ConnectionKey(
             PacketUtils.bytesToIp(srcIp), srcPort,
             PacketUtils.bytesToIp(dstIp), dstPort,
