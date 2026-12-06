@@ -143,77 +143,64 @@ class ZapretVpnService : VpnService() {
     }
 
     
-private suspend fun runTunnel() {
-    val pfd = vpnInterface ?: return
-    val inputStream = FileInputStream(pfd.fileDescriptor)
-    val outputStream = FileOutputStream(pfd.fileDescriptor)
-    val buf = ByteArray(32768)
-
-    val writeTun: (ByteArray) -> Unit = { packet ->
-        if (!tunClosed) {
-            try {
-                synchronized(outputStream) { outputStream.write(packet) }
-            } catch (e: Exception) {
-                if (!tunClosed) log("TUN write error: ${e.message}")
+    private suspend fun runTunnel() {
+        val pfd = vpnInterface ?: return
+        val inputStream = FileInputStream(pfd.fileDescriptor)
+        val outputStream = FileOutputStream(pfd.fileDescriptor)
+        val buf = ByteArray(32768)
+    
+        val writeTun: (ByteArray) -> Unit = { packet ->
+            if (!tunClosed) {
+                try {
+                    synchronized(outputStream) { outputStream.write(packet) }
+                } catch (e: Exception) {
+                    if (!tunClosed) log("TUN write error: ${e.message}")
+                }
             }
         }
+    
+        log("TUN tunnel running")
+        while (currentCoroutineContext().isActive) {
+            val n = try {
+                runInterruptible(Dispatchers.IO) { inputStream.read(buf) }
+            } catch (ce: CancellationException) {
+                log("TUN read cancelled: ${ce.message}")
+                break
+            } catch (e: Exception) {
+                log("TUN read error: ${e.javaClass.simpleName}: ${e.message}")
+                -1
+            }
+            if (n <= 0) {
+                val pfdValid = try { vpnInterface?.fileDescriptor?.valid() } catch (_: Exception) { null }
+                log("TUN read returned $n, breaking (tunClosed=$tunClosed, pfd valid=$pfdValid)")
+                break
+            }
+    
+            val packet = buf.copyOf(n)
+    
+            if (passthroughMode) {
+                writeTun(packet)
+                continue
+            }
+    
+            val version = PacketUtils.parseIpVersion(packet)
+            if (version != 4) {
+                writeTun(packet)
+                continue  // IPv6 not supported yet
+            }
+    
+            val protocol = PacketUtils.parseIpProtocol(packet)
+            val ipHL = PacketUtils.parseIpHeaderLen(packet)
+            if (ipHL > n) continue
+    
+            when (protocol) {
+                6  -> tcpHandler?.handlePacket(packet, writeTun) ?: writeTun(packet)
+                17 -> udpHandler?.handlePacket(packet, writeTun) ?: writeTun(packet)
+                else -> writeTun(packet)
+            }
+        }
+        log("TUN tunnel stopped")
     }
-
-    log("TUN tunnel running")
-    while (currentCoroutineContext().isActive) {
-        val n = try {
-            runInterruptible(Dispatchers.IO) { inputStream.read(buf) }
-        } catch (ce: CancellationException) {
-            log("TUN read cancelled: ${ce.message}")
-            break
-        } catch (e: Exception) {
-            log("TUN read error: ${e.javaClass.simpleName}: ${e.message}")
-            -1
-        }
-        if (n <= 0) {
-            val pfdValid = try { vpnInterface?.fileDescriptor?.valid() } catch (_: Exception) { null }
-            log("TUN read returned $n, breaking (tunClosed=$tunClosed, pfd valid=$pfdValid)")
-            break
-        }
-
-        val packet = buf.copyOf(n)
-
-        if (passthroughMode) {
-            writeTun(packet)
-            continue
-        }
-
-        val version = PacketUtils.parseIpVersion(packet)
-        if (version != 4) {
-            writeTun(packet)
-            continue  // IPv6 not supported yet
-        }
-
-        val protocol = PacketUtils.parseIpProtocol(packet)
-        val ipHL = PacketUtils.parseIpHeaderLen(packet)
-        if (ipHL > n) continue
-
-        when (protocol) {
-            6  -> tcpHandler?.handlePacket(packet, writeTun) ?: writeTun(packet)
-            17 -> udpHandler?.handlePacket(packet, writeTun) ?: writeTun(packet)
-            else -> writeTun(packet)
-        }
-    }
-    log("TUN tunnel stopped")
-}
-
-    private fun isTargetPort(port: Int, strategy: Strategy?): Boolean {
-        if (strategy == null) return true
-        return port in strategy.tcpPorts
-    }
-
-    private fun isUdpTargetPort(port: Int, strategy: Strategy?): Boolean {
-        if (strategy == null) return true
-        return port in strategy.udpPorts || (port in 19294..19344) || (port in 50000..50100)
-    }
-
-    private fun currentStrategy(): Strategy? =
-        StrategyPresets.ALL.find { it.id == currentStrategyId }
 
     private fun stopVpn() {
         if (!isRunning && vpnInterface == null) return
