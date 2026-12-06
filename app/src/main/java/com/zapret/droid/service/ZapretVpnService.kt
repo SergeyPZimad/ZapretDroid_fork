@@ -27,6 +27,8 @@ class ZapretVpnService : VpnService() {
         const val ACTION_STOP = "com.zapret.droid.STOP"
         const val EXTRA_STRATEGY_ID = "strategy_id"
         const val EXTRA_TELEGRAM_ENABLED = "telegram_enabled"
+        const val EXTRA_ONLY_YOUTUBE = "only_youtube"
+        const val EXTRA_PASS_VPN = "pass_throught"
         private const val CHANNEL_ID = "zapret_vpn"
         private const val NOTIFICATION_ID = 1
 
@@ -74,14 +76,16 @@ class ZapretVpnService : VpnService() {
             ACTION_START -> {
                 val strategyId = intent.getStringExtra(EXTRA_STRATEGY_ID) ?: "general"
                 val telegramEnabled = intent.getBooleanExtra(EXTRA_TELEGRAM_ENABLED, true)
+                val onlyYoutube = intent.getBooleanExtra(EXTRA_ONLY_YOUTUBE, true)
+                val passVpn = intent.getBooleanExtra(EXTRA_PASS_VPN, false)
                 val strategy = StrategyPresets.ALL.find { it.id == strategyId } ?: StrategyPresets.GENERAL
-                startVpn(strategy, telegramEnabled)
+                startVpn(strategy, telegramEnabled, onlyYoutube, passVpn)
             }
         }
         return START_STICKY
     }
 
-    private fun startVpn(strategy: Strategy, telegramEnabled: Boolean) {
+    private fun startVpn(strategy: Strategy, telegramEnabled: Boolean, onlyYoutube: Boolean, passVpn: Boolean) {
         DomainLists.load(this)
         createNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification(strategy.name))
@@ -95,8 +99,16 @@ class ZapretVpnService : VpnService() {
             .setMtu(1400)
             .setBlocking(true)
 
-        // Exclude our own app from VPN to prevent loops
-        try { builder.addDisallowedApplication(packageName) } catch (_: Exception) {}
+        if (onlyYoutube) {
+            try { builder.addAllowedApplication("com.google.android.youtube") } catch (_: Exception) {
+                // Exclude our own app from VPN to prevent loops
+                try { builder.addDisallowedApplication(packageName) } catch (_: Exception) {}
+            }
+        }
+        else {
+            // Exclude our own app from VPN to prevent loops
+            try { builder.addDisallowedApplication(packageName) } catch (_: Exception) {}
+        }
 
         vpnInterface = builder.establish() ?: run {
             log("Failed to establish VPN interface")
@@ -105,6 +117,7 @@ class ZapretVpnService : VpnService() {
         }
 
         currentStrategyId = strategy.id
+        passthroughMode = passVpn
         setRunning(true)
 
         tcpHandler = TcpProxyHandler(this, strategy) { log(it) }
@@ -170,7 +183,10 @@ class ZapretVpnService : VpnService() {
             }
 
             val version = PacketUtils.parseIpVersion(packet)
-            if (version != 4) continue  // IPv6 not supported yet
+            if (version != 4) {
+                writeTun(packet)
+                continue  // IPv6 not supported yet
+            }
 
             val protocol = PacketUtils.parseIpProtocol(packet)
             val ipHL = PacketUtils.parseIpHeaderLen(packet)
@@ -182,13 +198,16 @@ class ZapretVpnService : VpnService() {
                     if (isTargetPort(dstPort, strategy = currentStrategy())) {
                         tcpHandler?.handlePacket(packet, writeTun)
                     } else {
-                        // pass through unmodified (shouldn't happen since we route all traffic)
+                        writeTun(packet)
                     }
                 }
                 17 -> {  // UDP
                     val dstPort = PacketUtils.parseUdpDstPort(packet, ipHL)
                     if (isUdpTargetPort(dstPort, strategy = currentStrategy())) {
                         udpHandler?.handlePacket(packet, writeTun)
+                    }
+                    else {
+                        writeTun(packet)
                     }
                 }
             }
