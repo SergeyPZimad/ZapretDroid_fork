@@ -29,12 +29,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvStatus: TextView
     private lateinit var switchTelegram: SwitchMaterial
     private lateinit var switchAutostart: SwitchMaterial
+    private lateinit var switchPassVpn: SwitchMaterial
     private lateinit var onlyYoutubeSwitch: SwitchMaterial
     private lateinit var rvStrategies: RecyclerView
     private lateinit var rvLogs: RecyclerView
     private lateinit var statusIndicator: View
 
     private var selectedStrategy: Strategy = StrategyPresets.GENERAL
+    private var switchPassVpnValue = false
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -55,14 +57,6 @@ class MainActivity : AppCompatActivity() {
         setupClickListeners()
         updateStatusUi()
 
-        onlyYoutubeSwitch.setOnCheckedChangeListener { _, isChecked ->
-            runOnUiThread {
-                if(!ZapretVpnService.isRunning) {
-                    prefs.edit().putBoolean("only_youtube", isChecked).apply()
-                }
-            }
-        }
-
        ZapretVpnService.onStateChanged = { running ->
            runOnUiThread { updateStatusUi() }
        }
@@ -81,6 +75,7 @@ class MainActivity : AppCompatActivity() {
         tvStatus = findViewById(R.id.tvStatus)
         switchTelegram = findViewById(R.id.switchTelegram)
         switchAutostart = findViewById(R.id.switchAutostart)
+        switchPassVpn = findViewById(R.id.switchPassVpn)
         rvStrategies = findViewById(R.id.rvStrategies)
         rvLogs = findViewById(R.id.rvLogs)
         statusIndicator = findViewById(R.id.statusIndicator)
@@ -92,7 +87,7 @@ class MainActivity : AppCompatActivity() {
         selectedStrategy = StrategyPresets.ALL.find { it.id == savedId } ?: StrategyPresets.GENERAL
         switchTelegram.isChecked = prefs.getBoolean("telegram_enabled", true)
         switchAutostart.isChecked = prefs.getBoolean("autostart", false)
-        ZapretVpnService.passthroughMode = prefs.getBoolean("passthrough_mode", false)
+        onlyYoutubeSwitch.isChecked = prefs.getBoolean("only_youtube", false)
     }
 
     private fun setupStrategyList() {
@@ -125,9 +120,23 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        switchPassVpn.setOnCheckedChangeListener { _, checked ->
+            switchPassVpnValue = checked
+            updateStatusUi()
+        }
+
         switchTelegram.setOnCheckedChangeListener { _, checked ->
             prefs.edit().putBoolean("telegram_enabled", checked).apply()
             updateStatusUi()
+        }
+
+        onlyYoutubeSwitch.setOnCheckedChangeListener { _, isChecked ->
+            runOnUiThread {
+                if(!ZapretVpnService.isRunning) {
+                    prefs.edit().putBoolean("only_youtube", isChecked).apply()
+                }
+                updateStatusUi()
+            }
         }
 
         btnTelegramConnect.setOnClickListener {
@@ -154,6 +163,8 @@ class MainActivity : AppCompatActivity() {
             action = ZapretVpnService.ACTION_START
             putExtra(ZapretVpnService.EXTRA_STRATEGY_ID, selectedStrategy.id)
             putExtra(ZapretVpnService.EXTRA_TELEGRAM_ENABLED, switchTelegram.isChecked)
+            putExtra(ZapretVpnService.EXTRA_ONLY_YOUTUBE, onlyYoutubeSwitch.isChecked)
+            putExtra(ZapretVpnService.EXTRA_PASS_VPN, switchPassVpn.isChecked)
         }
         startForegroundService(intent)
     }
@@ -175,6 +186,7 @@ class MainActivity : AppCompatActivity() {
         rvStrategies.alpha = if (running) 0.5f else 1.0f
         rvStrategies.isEnabled = !running
         onlyYoutubeSwitch.isChecked = prefs.getBoolean("only_youtube", false)
+        switchPassVpn.isChecked = switchPassVpnValue
         btnTelegramConnect.visibility = if (running && switchTelegram.isChecked)
             android.view.View.VISIBLE else android.view.View.GONE
     }
