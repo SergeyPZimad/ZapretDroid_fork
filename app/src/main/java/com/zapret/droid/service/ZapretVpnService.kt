@@ -90,7 +90,7 @@ class ZapretVpnService : VpnService() {
             .addDnsServer("8.8.8.8")
             .addRoute("0.0.0.0", 0)
             .setMtu(1400)
-            .setBlocking(false)
+            .setBlocking(true)
 
         // Exclude our own app from VPN to prevent loops
         try { builder.addDisallowedApplication(packageName) } catch (_: Exception) {}
