@@ -10,7 +10,6 @@ import java.net.*
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 
 class TcpProxyHandler(
     private val vpnService: VpnService,
@@ -21,6 +20,7 @@ class TcpProxyHandler(
     private val activeConnections = ConcurrentHashMap<ConnectionKey, TcpSession>()
     private val tunWriteMutex = Mutex()
     private val secureRandom = SecureRandom()
+    private val protectFailLogged = AtomicBoolean(false)
 
     class TcpSession(
         val key: ConnectionKey,
@@ -168,9 +168,14 @@ class TcpProxyHandler(
         scope.launch {
             try {
                 val realSocket = Socket()
+                try {
+                    realSocket.bind(InetSocketAddress(0))
+                } catch (_: Exception) {}
                 val protected = vpnService.protect(realSocket)
                 if (!protected) {
-                    onLog("protect() failed for ${key.dstIp}:${key.dstPort}")
+                    if (protectFailLogged.compareAndSet(false, true)) {
+                        onLog("protect() failed for ${key.dstIp}:${key.dstPort} (further failures suppressed)")
+                    }
                     try { realSocket.close() } catch (_: Exception) {}
                     val rst = PacketUtils.buildIpTcpPacket(
                         srcIp = dstIp, dstIp = srcIp,
