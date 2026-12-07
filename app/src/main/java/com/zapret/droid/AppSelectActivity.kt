@@ -17,6 +17,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.switchmaterial.SwitchMaterial
 import com.zapret.droid.R
 import java.util.Locale
 
@@ -26,6 +27,9 @@ class AppSelectActivity : AppCompatActivity() {
     private lateinit var adapter: AppAdapter
     private lateinit var rvApps: RecyclerView
     private lateinit var etSearch: EditText
+    private lateinit var switchSystem: SwitchMaterial
+
+    private var allApps: List<AppInfoItem> = emptyList()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -38,12 +42,20 @@ class AppSelectActivity : AppCompatActivity() {
 
         rvApps = findViewById(R.id.rvApps)
         etSearch = findViewById(R.id.etSearch)
+        switchSystem = findViewById(R.id.switchSystem)
 
         val selected = prefs.getStringSet("selected_apps", emptySet())?.toMutableSet() ?: mutableSetOf()
 
-        adapter = AppAdapter(loadApps(), selected) { }
+        allApps = loadApps(includeSystem = switchSystem.isChecked)
+        adapter = AppAdapter(allApps, selected) { }
         rvApps.layoutManager = LinearLayoutManager(this)
         rvApps.adapter = adapter
+
+        switchSystem.setOnCheckedChangeListener { _, checked ->
+            allApps = loadApps(includeSystem = checked)
+            adapter.updateData(allApps)
+            adapter.filter(etSearch.text?.toString() ?: "")
+        }
 
         etSearch.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -63,22 +75,33 @@ class AppSelectActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadApps(): List<AppInfoItem> {
+    private fun loadApps(includeSystem: Boolean): List<AppInfoItem> {
         val pm = packageManager
         val result = mutableListOf<AppInfoItem>()
         val apps = pm.getInstalledApplications(PackageManager.GET_META_DATA)
         for (app in apps) {
             if (app.packageName == packageName) continue
-            val label = pm.getApplicationLabel(app).toString()
-            val hasLauncher = pm.getLaunchIntentForPackage(app.packageName) != null
-            if (!hasLauncher) continue
-            result.add(
-                AppInfoItem(
-                    label = label,
-                    packageName = app.packageName,
-                    icon = app.loadIcon(pm)
-                )
-            )
+
+            val hasActivity = try {
+                pm.getPackageInfo(app.packageName, PackageManager.GET_ACTIVITIES)
+                    .activities?.isNotEmpty() == true
+            } catch (_: Exception) { false }
+            if (!hasActivity) continue
+
+            val isSystem = (app.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+            if (!includeSystem && isSystem) continue
+
+            val label = try {
+                pm.getApplicationLabel(app).toString()
+            } catch (_: Exception) { app.packageName }
+
+            val icon = try {
+                app.loadIcon(pm)
+            } catch (_: Exception) {
+                pm.defaultActivityIcon
+            }
+
+            result.add(AppInfoItem(label, app.packageName, icon))
         }
         return result.sortedBy { it.label.lowercase(Locale.getDefault()) }
     }
@@ -90,7 +113,7 @@ class AppSelectActivity : AppCompatActivity() {
     )
 
     class AppAdapter(
-        private val allApps: List<AppInfoItem>,
+        private var allApps: List<AppInfoItem>,
         private val selected: MutableSet<String>,
         private val onChanged: (Set<String>) -> Unit
     ) : RecyclerView.Adapter<AppAdapter.VH>() {
@@ -134,6 +157,12 @@ class AppSelectActivity : AppCompatActivity() {
                 it.label.contains(query, ignoreCase = true) ||
                         it.packageName.contains(query, ignoreCase = true)
             }
+            notifyDataSetChanged()
+        }
+
+        fun updateData(newApps: List<AppInfoItem>) {
+            allApps = newApps
+            filtered = newApps
             notifyDataSetChanged()
         }
 
