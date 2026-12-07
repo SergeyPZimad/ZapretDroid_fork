@@ -5,7 +5,6 @@ import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
-import java.net.MulticastSocket
 import java.net.Socket
 
 class DpiBypass(private val strategy: Strategy) {
@@ -95,26 +94,18 @@ class DpiBypass(private val strategy: Strategy) {
     }
 
     /**
-     * Пытается выставить TTL на UDP-сокете.
-     * MulticastSocket умеет это через публичный API; обычный DatagramSocket — через reflection.
+     * TTL для UDP через reflection (PlainDatagramSocketImpl.setOption IP_TTL).
+     * MulticastSocket не используем — он биндится в конструкторе и ломает protect().
      * @return true если TTL успешно выставлен.
      */
     private fun setUdpTtl(socket: DatagramSocket, ttl: Int): Boolean {
-        // 1) Публичный API MulticastSocket
-        if (socket is MulticastSocket) {
-            return try {
-                socket.timeToLive = ttl
-                true
-            } catch (_: Exception) {
-                false
-            }
-        }
-        // 2) Reflection для обычного DatagramSocket (Android: PlainDatagramSocketImpl.setOption)
         return try {
             val implField = DatagramSocket::class.java.getDeclaredField("impl")
             implField.isAccessible = true
             val impl = implField.get(socket)
-            val setOptMethod = impl.javaClass.getMethod("setOption", Int::class.java, Any::class.java)
+            val setOptMethod = impl.javaClass.getMethod(
+                "setOption", Int::class.java, Any::class.java
+            )
             setOptMethod.invoke(impl, 0x03 /* IP_TTL */, ttl)
             true
         } catch (_: Exception) {
