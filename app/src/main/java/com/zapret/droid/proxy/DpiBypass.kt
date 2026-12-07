@@ -51,20 +51,36 @@ class DpiBypass(private val strategy: Strategy) {
         }
     }
 
-    fun applyOnUdpSend(socket: DatagramSocket, realDst: InetSocketAddress, payload: ByteArray) {
+    /**
+     * Отправляет UDP payload с DPI-обходом.
+     * @return true если удалось отправить fake-пакеты с TTL (или fake не требовался),
+     *         false если fake нужен, но TTL выставить не удалось — тогда fake НЕ отправлялся,
+     *         чтобы не долететь до реального сервера и не сломать QUIC.
+     */
+    fun applyOnUdpSend(socket: DatagramSocket, realDst: InetSocketAddress, payload: ByteArray): Boolean {
+        var fakeSent = true
+
         if (strategy.dpiDesync.contains(DesyncMethod.FAKE)) {
             val fakeData = getFakeUdpData()
-            // Use MulticastSocket cast to set TTL; fallback to plain send if unavailable
-            val mc = socket as? MulticastSocket
-            repeat(strategy.dpiDesyncRepeats) {
-                try {
-                    mc?.timeToLive = strategy.fakeTtl
-                    socket.send(DatagramPacket(fakeData, fakeData.size, realDst))
-                } catch (_: Exception) {}
+            val ttlApplied = setUdpTtl(socket, strategy.fakeTtl)
+
+            if (ttlApplied) {
+                repeat(strategy.dpiDesyncRepeats) {
+                    try {
+                        socket.send(DatagramPacket(fakeData, fakeData.size, realDst))
+                    } catch (_: Exception) {}
+                }
+                // восстанавливаем TTL, чтобы реальный пакет ушёл с нормальным TTL
+                setUdpTtl(socket, 64)
+            } else {
+                // TTL выставить не удалось — fake-пакеты долетят до сервера и сломают QUIC.
+                // Лучше не отправлять их вообще.
+                fakeSent = false
             }
-            try { mc?.timeToLive = 64 } catch (_: Exception) {}
         }
+
         socket.send(DatagramPacket(payload, payload.size, realDst))
+        return fakeSent
     }
 
     private fun setTtl(socket: Socket, ttl: Int) {
@@ -76,6 +92,34 @@ class DpiBypass(private val strategy: Strategy) {
             val setOptMethod = impl.javaClass.getMethod("setOption", Int::class.java, Any::class.java)
             setOptMethod.invoke(impl, 0x03 /* IP_TTL */, ttl)
         } catch (_: Exception) {}
+    }
+
+    /**
+     * Пытается выставить TTL на UDP-сокете.
+     * MulticastSocket умеет это через публичный API; обычный DatagramSocket — через reflection.
+     * @return true если TTL успешно выставлен.
+     */
+    private fun setUdpTtl(socket: DatagramSocket, ttl: Int): Boolean {
+        // 1) Публичный API MulticastSocket
+        if (socket is MulticastSocket) {
+            return try {
+                socket.timeToLive = ttl
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+        // 2) Reflection для обычного DatagramSocket (Android: PlainDatagramSocketImpl.setOption)
+        return try {
+            val implField = DatagramSocket::class.java.getDeclaredField("impl")
+            implField.isAccessible = true
+            val impl = implField.get(socket)
+            val setOptMethod = impl.javaClass.getMethod("setOption", Int::class.java, Any::class.java)
+            setOptMethod.invoke(impl, 0x03 /* IP_TTL */, ttl)
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun sendFakePackets(socket: Socket, out: OutputStream) {
