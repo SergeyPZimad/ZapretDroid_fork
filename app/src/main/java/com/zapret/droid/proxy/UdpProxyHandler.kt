@@ -186,10 +186,18 @@ class UdpProxyHandler(
         writeTun: (ByteArray) -> Unit,
         useDpi: Boolean
     ): UdpSession {
-        // MulticastSocket наследует DatagramSocket и умеет setTimeToLive через публичный API,
-        // что делает выставление TTL для fake-пакетов надёжным на всех API уровнях.
-        val sock = MulticastSocket()
-        vpnService.protect(sock)
+        // FIX protect(): DatagramSocket(null) → protect() → bind(0).
+        // MulticastSocket НЕ используем — он биндится в конструкторе и protect() после bind возвращает false.
+        val sock = ProtectUtils.createProtectedUdpSocket(vpnService)
+            ?: run {
+                // protect() не удался (нет underlying-сети, rate-limit, гонка старта).
+                // Возвращаем «мёртвую» сессию — handlePacket её увидит как closed
+                // и не будет слать пакеты в TUN (никакой петли).
+                onLog("UDP protect() failed for ${key.dstIp}:${key.dstPort} — session skipped")
+                val dead = DatagramSocket()
+                try { dead.close() } catch (_: Exception) {}
+                return UdpSession(key, dead).also { it.close() }
+            }
 
         val session = UdpSession(key, sock)
         val map = if (useDpi) sessions else passthroughSessions
