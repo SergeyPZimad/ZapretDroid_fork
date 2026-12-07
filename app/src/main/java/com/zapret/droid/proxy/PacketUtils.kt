@@ -2,6 +2,7 @@ package com.zapret.droid.proxy
 
 import java.net.InetAddress
 import java.nio.ByteBuffer
+import kotlin.random.Random
 
 object PacketUtils {
 
@@ -61,26 +62,26 @@ object PacketUtils {
         flags: Int,
         windowSize: Int = 65535,
         payload: ByteArray = ByteArray(0),
-        ttl: Int = 64
+        ttl: Int = 64,
+        ipId: Int = Random.nextInt(0x10000)
     ): ByteArray {
         val tcpLen = 20 + payload.size
         val totalLen = 20 + tcpLen
 
         val buf = ByteArray(totalLen)
-        // IP header
-        buf[0] = 0x45.toByte()                                        // version=4, IHL=5
+        buf[0] = 0x45.toByte()
         buf[1] = 0x00
         buf[2] = ((totalLen shr 8) and 0xFF).toByte()
         buf[3] = (totalLen and 0xFF).toByte()
-        buf[4] = 0x00; buf[5] = 0x00                                  // id
-        buf[6] = 0x40; buf[7] = 0x00                                  // flags=DF, frag=0
+        buf[4] = ((ipId shr 8) and 0xFF).toByte()
+        buf[5] = (ipId and 0xFF).toByte()
+        buf[6] = 0x40; buf[7] = 0x00
         buf[8] = ttl.toByte()
-        buf[9] = 0x06                                                  // protocol TCP
-        buf[10] = 0x00; buf[11] = 0x00                                // checksum (calculated later)
+        buf[9] = 0x06
+        buf[10] = 0x00; buf[11] = 0x00
         srcIp.copyInto(buf, 12)
         dstIp.copyInto(buf, 16)
 
-        // TCP header
         val tcpOff = 20
         buf[tcpOff] = ((srcPort shr 8) and 0xFF).toByte()
         buf[tcpOff + 1] = (srcPort and 0xFF).toByte()
@@ -88,16 +89,15 @@ object PacketUtils {
         buf[tcpOff + 3] = (dstPort and 0xFF).toByte()
         putUInt32(buf, tcpOff + 4, seq)
         putUInt32(buf, tcpOff + 8, ack)
-        buf[tcpOff + 12] = 0x50.toByte()                             // data offset=5
+        buf[tcpOff + 12] = 0x50.toByte()
         buf[tcpOff + 13] = flags.toByte()
         buf[tcpOff + 14] = ((windowSize shr 8) and 0xFF).toByte()
         buf[tcpOff + 15] = (windowSize and 0xFF).toByte()
-        buf[tcpOff + 16] = 0x00; buf[tcpOff + 17] = 0x00            // checksum
-        buf[tcpOff + 18] = 0x00; buf[tcpOff + 19] = 0x00            // urgent
+        buf[tcpOff + 16] = 0x00; buf[tcpOff + 17] = 0x00
+        buf[tcpOff + 18] = 0x00; buf[tcpOff + 19] = 0x00
 
         payload.copyInto(buf, tcpOff + 20)
 
-        // compute checksums
         putUInt16(buf, 10, ipChecksum(buf, 0, 20))
         putUInt16(buf, tcpOff + 16, tcpChecksum(buf, srcIp, dstIp, tcpOff, tcpLen))
 
@@ -110,7 +110,8 @@ object PacketUtils {
         srcPort: Int,
         dstPort: Int,
         payload: ByteArray,
-        ttl: Int = 64
+        ttl: Int = 64,
+        ipId: Int = Random.nextInt(0x10000)
     ): ByteArray {
         val udpLen = 8 + payload.size
         val totalLen = 20 + udpLen
@@ -120,10 +121,11 @@ object PacketUtils {
         buf[1] = 0x00
         buf[2] = ((totalLen shr 8) and 0xFF).toByte()
         buf[3] = (totalLen and 0xFF).toByte()
-        buf[4] = 0x00; buf[5] = 0x00
+        buf[4] = ((ipId shr 8) and 0xFF).toByte()
+        buf[5] = (ipId and 0xFF).toByte()
         buf[6] = 0x40; buf[7] = 0x00
         buf[8] = ttl.toByte()
-        buf[9] = 0x11                                                  // UDP
+        buf[9] = 0x11
         buf[10] = 0x00; buf[11] = 0x00
         srcIp.copyInto(buf, 12)
         dstIp.copyInto(buf, 16)
@@ -197,7 +199,6 @@ object PacketUtils {
 
     fun bytesToIp(b: ByteArray): String = InetAddress.getByAddress(b).hostAddress ?: ""
 
-    // TCP flags
     const val FLAG_FIN = 0x01
     const val FLAG_SYN = 0x02
     const val FLAG_RST = 0x04
