@@ -23,25 +23,14 @@ class UdpProxyHandler(
     ) {
         private val lock = Any()
         @Volatile private var closed = false
+        @Volatile private var job: Job? = null
 
-        @Volatile
-        private var job: Job? = null
-
-        internal fun attachJob(j: Job) {
-            job = j
-        }
-
+        internal fun attachJob(j: Job) { job = j }
         val isClosed: Boolean get() = closed
 
         fun withSocket(block: (DatagramSocket) -> Unit): Boolean = synchronized(lock) {
             if (closed) return false
-            try {
-                block(socket)
-                return true
-            } catch (e: SocketException) {
-                closed = true
-                return false
-            }
+            try { block(socket); return true } catch (e: SocketException) { closed = true; return false }
         }
 
         fun close() {
@@ -54,8 +43,13 @@ class UdpProxyHandler(
         }
     }
 
+    // Сессии с DPI-обходом (перехваченные порты)
     private val sessions = ConcurrentHashMap<ConnectionKey, UdpSession>()
+    // Passthrough-сессии (неперехваченные порты) — переиспользуются, а не создаются на каждый пакет
+    private val passthroughSessions = ConcurrentHashMap<ConnectionKey, UdpSession>()
+
     private val SESSION_TIMEOUT_MS = 30_000L
+    private val PASSTHROUGH_TIMEOUT_MS = 30_000L
 
     private suspend fun writeTunSafe(writeTun: (ByteArray) -> Unit, packet: ByteArray) {
         tunWriteMutex.withLock { writeTun(packet) }
@@ -70,8 +64,7 @@ class UdpProxyHandler(
         val srcPort = PacketUtils.parseUdpSrcPort(buf, ipHL)
         val payload = PacketUtils.parseUdpPayload(buf, ipHL)
 
-        // Порт не наш — делаем passthrough через реальный сокет, чтобы пакет
-        // не умер в TUN (см. разбор проблемы: writeTun(buf) для чужих пакетов — баг).
+        // Порт не наш — passthrough через переиспользуемую сессию
         if (!isTargetPort(dstPort)) {
             passthroughUdp(srcIp, dstIp, srcPort, dstPort, payload, writeTun)
             return
@@ -84,22 +77,22 @@ class UdpProxyHandler(
         )
 
         var session = sessions.getOrPut(key) {
-            createSession(key, srcIp, dstIp, srcPort, dstPort, writeTun)
+            createSession(key, srcIp, dstIp, srcPort, dstPort, writeTun, useDpi = true)
         }
         if (session.isClosed) {
             sessions.remove(key, session)
             session = sessions.getOrPut(key) {
-                createSession(key, srcIp, dstIp, srcPort, dstPort, writeTun)
+                createSession(key, srcIp, dstIp, srcPort, dstPort, writeTun, useDpi = true)
             }
         }
         session.lastActivity = System.currentTimeMillis()
 
         val dstAddr = InetSocketAddress(key.dstIp, key.dstPort)
         val currentSession = session
+        val bypass = DpiBypass(strategy)
 
         scope.launch {
             try {
-                val bypass = DpiBypass(strategy)
                 val sent = currentSession.withSocket { sock ->
                     bypass.applyOnUdpSend(sock, dstAddr, payload)
                 }
@@ -121,13 +114,8 @@ class UdpProxyHandler(
         return port in strategy.udpPorts || (port in 19294..19344) || (port in 50000..50100)
     }
 
-    /**
-     * Passthrough для UDP-пакетов на неперехваченные порты.
-     * Создаём реальный сокет, protect'им его, шлём payload и ждём ответ —
-     * ответ отдаём в TUN как пакет от сервера к клиенту.
-     * Это одноразовая операция (без сессии), потому что неперехваченные порты
-     * обычно не требуют DPI-обхода и не несут длинного состояния.
-     */
+    // -------- Passthrough с кэшем сессий (п.3) --------
+
     private fun passthroughUdp(
         srcIp: ByteArray,
         dstIp: ByteArray,
@@ -136,55 +124,46 @@ class UdpProxyHandler(
         payload: ByteArray,
         writeTun: (ByteArray) -> Unit
     ) {
+        val key = ConnectionKey(
+            PacketUtils.bytesToIp(srcIp), srcPort,
+            PacketUtils.bytesToIp(dstIp), dstPort,
+            17
+        )
+
+        var session = passthroughSessions.getOrPut(key) {
+            createSession(key, srcIp, dstIp, srcPort, dstPort, writeTun, useDpi = false)
+        }
+        if (session.isClosed) {
+            passthroughSessions.remove(key, session)
+            session = passthroughSessions.getOrPut(key) {
+                createSession(key, srcIp, dstIp, srcPort, dstPort, writeTun, useDpi = false)
+            }
+        }
+        session.lastActivity = System.currentTimeMillis()
+
+        val dstAddr = InetSocketAddress(key.dstIp, key.dstPort)
+        val currentSession = session
+
         scope.launch {
-            var sock: DatagramSocket? = null
             try {
-                val s = MulticastSocket()
-                if (!vpnService.protect(s)) {
-                    onLog("UDP passthrough protect() failed ${PacketUtils.bytesToIp(dstIp)}:$dstPort")
-                    try { s.close() } catch (_: Exception) {}
-                    return@launch
+                val sent = currentSession.withSocket { sock ->
+                    sock.send(DatagramPacket(payload, payload.size, dstAddr))
                 }
-                s.soTimeout = 5_000
-                sock = s
-
-                val dstAddr = InetSocketAddress(
-                    InetAddress.getByAddress(dstIp),
-                    dstPort
-                )
-                s.send(DatagramPacket(payload, payload.size, dstAddr))
-
-                val respBuf = ByteArray(65507)
-                val respPkt = DatagramPacket(respBuf, respBuf.size)
-                try {
-                    s.receive(respPkt)
-                } catch (_: SocketTimeoutException) {
-                    return@launch
-                } catch (_: Exception) {
-                    return@launch
+                if (!sent) {
+                    onLog("UDP passthrough send skipped ${key.dstIp}:${key.dstPort}")
                 }
-
-                // Проверяем, что ответ действительно от целевого сервера
-                if (!isSameEndpoint(respPkt, dstIp, dstPort)) {
-                    return@launch
-                }
-
-                val data = respPkt.data.copyOf(respPkt.length)
-                val resp = PacketUtils.buildIpUdpPacket(
-                    srcIp = dstIp, dstIp = srcIp,
-                    srcPort = dstPort, dstPort = srcPort,
-                    payload = data
-                )
-                writeTunSafe(writeTun, resp)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                onLog("UDP passthrough error ${PacketUtils.bytesToIp(dstIp)}:$dstPort - ${e.message}")
-            } finally {
-                try { sock?.close() } catch (_: Exception) {}
+                onLog("UDP passthrough send error ${key.dstIp}:${key.dstPort} - ${e.message}")
+                if (passthroughSessions.remove(key, currentSession)) {
+                    currentSession.close()
+                }
             }
         }
     }
+
+    // -------- Создание сессии (общее для DPI и passthrough) --------
 
     private fun createSession(
         key: ConnectionKey,
@@ -192,14 +171,14 @@ class UdpProxyHandler(
         dstIp: ByteArray,
         srcPort: Int,
         dstPort: Int,
-        writeTun: (ByteArray) -> Unit
+        writeTun: (ByteArray) -> Unit,
+        useDpi: Boolean
     ): UdpSession {
-        // MulticastSocket вместо DatagramSocket — чтобы applyOnUdpSend мог
-        // выставлять timeToLive для fake-пакетов (иначе cast в MulticastSocket всегда null).
         val sock = MulticastSocket()
         vpnService.protect(sock)
 
         val session = UdpSession(key, sock)
+        val map = if (useDpi) sessions else passthroughSessions
 
         val job = scope.launch {
             val buf = ByteArray(65507)
@@ -208,12 +187,7 @@ class UdpProxyHandler(
                 val data: ByteArray
                 try {
                     withContext(Dispatchers.IO) { sock.receive(pkt) }
-                    // ВАЖНО: проверяем, что ответ пришёл именно от целевого сервера,
-                    // а не от кого-то другого на этот же локальный порт.
-                    if (!isSameEndpoint(pkt, dstIp, dstPort)) {
-                        // Чужой пакет — игнорируем (не отдаём клиенту как ответ от dstIp:dstPort).
-                        continue
-                    }
+                    if (!isSameEndpoint(pkt, dstIp, dstPort)) continue
                     data = pkt.data.copyOf(pkt.length)
                 } catch (e: CancellationException) {
                     throw e
@@ -235,18 +209,13 @@ class UdpProxyHandler(
                     break
                 }
             }
-            if (sessions.remove(key, session)) {
-                session.close()
-            }
+            if (map.remove(key, session)) session.close()
         }
 
         session.attachJob(job)
         return session
     }
 
-    /**
-     * Сравнивает отправителя полученного пакета с ожидаемым (dstIp, dstPort).
-     */
     private fun isSameEndpoint(pkt: DatagramPacket, expectedIp: ByteArray, expectedPort: Int): Boolean {
         if (pkt.port != expectedPort) return false
         val addr = pkt.address ?: return false
@@ -257,9 +226,12 @@ class UdpProxyHandler(
         val now = System.currentTimeMillis()
         sessions.forEach { (k, s) ->
             if (now - s.lastActivity > SESSION_TIMEOUT_MS) {
-                if (sessions.remove(k, s)) {
-                    s.close()
-                }
+                if (sessions.remove(k, s)) s.close()
+            }
+        }
+        passthroughSessions.forEach { (k, s) ->
+            if (now - s.lastActivity > PASSTHROUGH_TIMEOUT_MS) {
+                if (passthroughSessions.remove(k, s)) s.close()
             }
         }
     }
@@ -268,5 +240,7 @@ class UdpProxyHandler(
         scope.cancel()
         sessions.values.forEach { it.close() }
         sessions.clear()
+        passthroughSessions.values.forEach { it.close() }
+        passthroughSessions.clear()
     }
 }
