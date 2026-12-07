@@ -97,9 +97,7 @@ class ZapretVpnService : VpnService() {
             .setBlocking(true)
 
         if (selectedApps.isNotEmpty()) {
-            // Перехватываем только выбранные приложения
             log("Перехват для ${selectedApps.size} приложений")
-            // Свой пакет не добавляем в allowed, чтобы не было петли
             for (pkg in selectedApps) {
                 if (pkg == packageName) continue
                 try {
@@ -109,7 +107,6 @@ class ZapretVpnService : VpnService() {
                 }
             }
         } else {
-            // Exclude our own app from VPN to prevent loops
             try { builder.addDisallowedApplication(packageName) } catch (_: Exception) {}
         }
 
@@ -119,20 +116,24 @@ class ZapretVpnService : VpnService() {
             return
         }
 
-        // FIX protect(): даём ConnectivityService применить VPN-маршруты.
-        // Иначе первые protect() (особенно из handleSyn / UDP createSession)
-        // падают с false из-за гонки старта.
+        // FIX protect(): даём ConnectivityService применить VPN-маршруты
         try { Thread.sleep(150) } catch (_: InterruptedException) { }
 
         currentStrategyId = strategy.id
         tunClosed = false
         setRunning(true)
 
-        tcpHandler = TcpProxyHandler(this, strategy) { log(it) }
-        udpHandler = UdpProxyHandler(this, strategy) { log(it) }
+        // FIX protect(): наше приложение в VPN только если мы явно добавили себя в allowed.
+        // В текущей архитектуре — нет (либо disallowed нашего пакета, либо allowed только выбранных).
+        // Значит protect() НЕ нужен: сокеты нашего процесса и так идут в underlying-сеть.
+        val ourAppInVpn = selectedApps.contains(packageName)
+        log("ourAppInVpn=$ourAppInVpn selectedApps=${selectedApps.size}")
+
+        tcpHandler = TcpProxyHandler(this, strategy, ourAppInVpn) { log(it) }
+        udpHandler = UdpProxyHandler(this, strategy, ourAppInVpn) { log(it) }
 
         if (telegramEnabled && strategy.telegramEnabled) {
-            telegramProxy = TelegramWsProxy(this) { log(it) }
+            telegramProxy = TelegramWsProxy(this, ourAppInVpn) { log(it) }
             scope.launch { telegramProxy?.start() }
         }
 
@@ -186,7 +187,6 @@ class ZapretVpnService : VpnService() {
 
             val version = PacketUtils.parseIpVersion(packet)
             if (version != 4) {
-                //writeTun(packet)
                 continue  // IPv6 not supported yet
             }
 
@@ -197,7 +197,6 @@ class ZapretVpnService : VpnService() {
             when (protocol) {
                 6  -> tcpHandler?.handlePacket(packet, writeTun) ?: writeTun(packet)
                 17 -> udpHandler?.handlePacket(packet, writeTun) ?: writeTun(packet)
-                //else -> writeTun(packet)
             }
         }
         log("TUN tunnel stopped")
