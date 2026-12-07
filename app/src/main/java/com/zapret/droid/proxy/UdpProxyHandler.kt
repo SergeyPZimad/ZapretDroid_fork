@@ -11,6 +11,10 @@ import java.util.concurrent.ConcurrentHashMap
 class UdpProxyHandler(
     private val vpnService: VpnService,
     private val strategy: Strategy,
+    // FIX protect(): true только если НАШ процесс реально в VPN.
+    // В текущей архитектуре (addAllowedApplication(selected) без нашего пакета,
+    // либо addDisallowedApplication(packageName)) наш процесс вне VPN → false → protect() не нужен.
+    private val ourAppInVpn: Boolean,
     private val onLog: (String) -> Unit
 ) {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -25,7 +29,6 @@ class UdpProxyHandler(
         @Volatile private var closed = false
         @Volatile private var job: Job? = null
 
-        // Логируем отсутствие TTL один раз на сессию, чтобы не спамить
         @Volatile var fakeTtlUnavailableLogged = false
 
         internal fun attachJob(j: Job) { job = j }
@@ -46,9 +49,7 @@ class UdpProxyHandler(
         }
     }
 
-    // Сессии с DPI-обходом (перехваченные порты)
     private val sessions = ConcurrentHashMap<ConnectionKey, UdpSession>()
-    // Passthrough-сессии (неперехваченные порты + DNS) — переиспользуются
     private val passthroughSessions = ConcurrentHashMap<ConnectionKey, UdpSession>()
 
     private val SESSION_TIMEOUT_MS = 30_000L
@@ -69,7 +70,6 @@ class UdpProxyHandler(
         val srcPort = PacketUtils.parseUdpSrcPort(buf, ipHL)
         val payload = PacketUtils.parseUdpPayload(buf, ipHL)
 
-        // DNS и всё, что не наш target — passthrough без DpiBypass
         if (dstPort == 53 || !isTargetPort(dstPort)) {
             passthroughUdp(srcIp, dstIp, srcPort, dstPort, payload, writeTun)
             return
@@ -122,11 +122,8 @@ class UdpProxyHandler(
 
     private fun isTargetPort(port: Int): Boolean {
         if (port == 53) return false
-        // Только то, что реально в конфиге стратегии или Discord media-диапазон.
         return port in strategy.udpPorts || (port in 19294..19344)
     }
-
-    // -------- Passthrough с кэшем сессий --------
 
     private fun passthroughUdp(
         srcIp: ByteArray,
@@ -175,8 +172,6 @@ class UdpProxyHandler(
         }
     }
 
-    // -------- Создание сессии (общее для DPI и passthrough) --------
-
     private fun createSession(
         key: ConnectionKey,
         srcIp: ByteArray,
@@ -186,20 +181,24 @@ class UdpProxyHandler(
         writeTun: (ByteArray) -> Unit,
         useDpi: Boolean
     ): UdpSession {
-        // FIX protect(): DatagramSocket(null) → protect() → bind(0).
-        // MulticastSocket НЕ используем — он биндится в конструкторе и protect() после bind возвращает false.
-        val sock = ProtectUtils.createProtectedUdpSocket(vpnService)
-            ?: run {
-                // protect() не удался (нет underlying-сети, rate-limit, гонка старта).
-                // Возвращаем «мёртвую» сессию — handlePacket её увидит как closed
-                // и не будет слать пакеты в TUN (никакой петли).
-                onLog("UDP protect() failed for ${key.dstIp}:${key.dstPort} — session skipped")
-                val dead = DatagramSocket()
-                try { dead.close() } catch (_: Exception) {}
-                return UdpSession(key, dead).also { it.close() }
-            }
+        // FIX protect(): если наш процесс НЕ в VPN — protect() не нужен,
+        // сокет и так идёт в underlying. Если в VPN — protect() обязателен.
+        val sock: DatagramSocket? = if (ourAppInVpn) {
+            ProtectUtils.createProtectedUdpSocket(vpnService)
+        } else {
+            try {
+                DatagramSocket(null as SocketAddress?).apply { bind(InetSocketAddress(0)) }
+            } catch (_: Exception) { null }
+        }
 
-        val session = UdpSession(key, sock)
+        val safeSock = sock ?: run {
+            onLog("UDP socket create failed for ${key.dstIp}:${key.dstPort} — session skipped")
+            val dead = DatagramSocket()
+            try { dead.close() } catch (_: Exception) {}
+            return UdpSession(key, dead).also { it.close() }
+        }
+
+        val session = UdpSession(key, safeSock)
         val map = if (useDpi) sessions else passthroughSessions
 
         val job = scope.launch {
@@ -208,7 +207,7 @@ class UdpProxyHandler(
                 val pkt = DatagramPacket(buf, buf.size)
                 val data: ByteArray
                 try {
-                    withContext(Dispatchers.IO) { sock.receive(pkt) }
+                    withContext(Dispatchers.IO) { safeSock.receive(pkt) }
                     if (!isSameEndpoint(pkt, dstIp, dstPort)) continue
                     data = pkt.data.copyOf(pkt.length)
                 } catch (e: CancellationException) {
@@ -240,8 +239,6 @@ class UdpProxyHandler(
 
     private fun isSameEndpoint(pkt: DatagramPacket, expectedIp: ByteArray, expectedPort: Int): Boolean {
         if (pkt.port != expectedPort) return false
-        // DNS-серверы (1.1.1.1 → 1.0.0.1 и т.п.) могут отвечать с другого адреса —
-        // для 53 принимаем любой IP.
         if (expectedPort == 53) return true
         val addr = pkt.address ?: return false
         return addr.address.contentEquals(expectedIp)
