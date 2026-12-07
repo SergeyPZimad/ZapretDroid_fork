@@ -27,8 +27,6 @@ class ZapretVpnService : VpnService() {
         const val ACTION_STOP = "com.zapret.droid.STOP"
         const val EXTRA_STRATEGY_ID = "strategy_id"
         const val EXTRA_TELEGRAM_ENABLED = "telegram_enabled"
-        const val EXTRA_ONLY_YOUTUBE = "only_youtube"
-        const val EXTRA_PASS_VPN = "pass_throught"
         const val EXTRA_SELECTED_APPS = "selected_apps"
         private const val CHANNEL_ID = "zapret_vpn"
         private const val NOTIFICATION_ID = 1
@@ -37,9 +35,6 @@ class ZapretVpnService : VpnService() {
             private set
         @Volatile var currentStrategyId: String = ""
             private set
-
-        // Перехватывать трафик, но не прогонять через стратегии/handlers — возвращать пакеты в TUN как есть
-        @Volatile var passthroughMode: Boolean = false
 
         val logBuffer = ArrayDeque<String>(500)
         @Volatile var onStateChanged: ((Boolean) -> Unit)? = null
@@ -78,18 +73,16 @@ class ZapretVpnService : VpnService() {
             ACTION_START -> {
                 val strategyId = intent.getStringExtra(EXTRA_STRATEGY_ID) ?: "general"
                 val telegramEnabled = intent.getBooleanExtra(EXTRA_TELEGRAM_ENABLED, true)
-                val onlyYoutube = intent.getBooleanExtra(EXTRA_ONLY_YOUTUBE, true)
-                val passVpn = intent.getBooleanExtra(EXTRA_PASS_VPN, false)
                 selectedApps = intent.getStringArrayListExtra(EXTRA_SELECTED_APPS)
                     ?.toSet() ?: emptySet()
                 val strategy = StrategyPresets.ALL.find { it.id == strategyId } ?: StrategyPresets.GENERAL
-                startVpn(strategy, telegramEnabled, onlyYoutube, passVpn)
+                startVpn(strategy, telegramEnabled)
             }
         }
         return START_STICKY
     }
 
-    private fun startVpn(strategy: Strategy, telegramEnabled: Boolean, onlyYoutube: Boolean, passVpn: Boolean) {
+    private fun startVpn(strategy: Strategy, telegramEnabled: Boolean) {
         DomainLists.load(this)
         createNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification(strategy.name))
@@ -103,13 +96,7 @@ class ZapretVpnService : VpnService() {
             .setMtu(1400)
             .setBlocking(true)
 
-        if (onlyYoutube) {
-            try { builder.addAllowedApplication("com.google.android.youtube") } catch (e: Exception) {
-                log("Failed only youtube ${e.message}")
-                stopSelf()
-                return
-            }
-        } else if (selectedApps.isNotEmpty()) {
+        if (selectedApps.isNotEmpty()) {
             // Перехватываем только выбранные приложения
             log("Перехват для ${selectedApps.size} приложений")
             // Свой пакет не добавляем в allowed, чтобы не было петли
@@ -133,7 +120,6 @@ class ZapretVpnService : VpnService() {
         }
 
         currentStrategyId = strategy.id
-        passthroughMode = passVpn
         setRunning(true)
 
         tcpHandler = TcpProxyHandler(this, strategy) { log(it) }
@@ -147,7 +133,6 @@ class ZapretVpnService : VpnService() {
         log("ZapretDroid started — strategy: ${strategy.name}")
         log("TCP ports: ${strategy.tcpPorts.joinToString()}")
         log("UDP ports: ${strategy.udpPorts.joinToString()}")
-        if (passthroughMode) log("Passthrough mode enabled")
 
         tunnelJob = scope.launch { runTunnel() }
         cleanupJob = scope.launch {
@@ -192,11 +177,6 @@ class ZapretVpnService : VpnService() {
             }
 
             val packet = buf.copyOf(n)
-
-            if (passthroughMode) {
-                //writeTun(packet)
-                continue
-            }
 
             val version = PacketUtils.parseIpVersion(packet)
             if (version != 4) {
