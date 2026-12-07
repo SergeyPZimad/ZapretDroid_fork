@@ -119,6 +119,11 @@ class ZapretVpnService : VpnService() {
             return
         }
 
+        // FIX protect(): даём ConnectivityService применить VPN-маршруты.
+        // Иначе первые protect() (особенно из handleSyn / UDP createSession)
+        // падают с false из-за гонки старта.
+        try { Thread.sleep(150) } catch (_: InterruptedException) { }
+
         currentStrategyId = strategy.id
         tunClosed = false
         setRunning(true)
