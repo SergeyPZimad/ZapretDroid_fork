@@ -185,6 +185,7 @@ class ZapretVpnService : VpnService() {
 
             val version = PacketUtils.parseIpVersion(packet)
             if (version != 4) {
+                logDropped("IPv$version unsupported", packet, n)
                 continue  // IPv6 not supported yet
             }
 
@@ -195,6 +196,7 @@ class ZapretVpnService : VpnService() {
             when (protocol) {
                 6  -> tcpHandler?.handlePacket(packet, writeTun) ?: writeTun(packet)
                 17 -> udpHandler?.handlePacket(packet, writeTun) ?: writeTun(packet)
+                else -> logDropped("protocol $protocol not handled", packet, n)
             }
         }
         log("TUN tunnel stopped")
@@ -251,5 +253,65 @@ class ZapretVpnService : VpnService() {
             .addAction(R.drawable.ic_stop, "Стоп", stopIntent)
             .setOngoing(true)
             .build()
+    }
+
+    private val droppedLogThrottle = HashMap<String, Long>()
+    private val DROPPED_LOG_INTERVAL_MS = 5_000L
+    
+    private fun logDropped(reason: String, packet: ByteArray, n: Int) {
+        val version = (packet[0].toInt() and 0xFF) shr 4
+        val srcIp: String
+        val dstIp: String
+        val proto: Int
+        val sport: Int
+        val dport: Int
+    
+        if (version == 4 && n >= 20) {
+            srcIp = PacketUtils.bytesToIp(PacketUtils.parseIpSrc(packet))
+            dstIp = PacketUtils.bytesToIp(PacketUtils.parseIpDst(packet))
+            proto = PacketUtils.parseIpProtocol(packet)
+            val ipHL = PacketUtils.parseIpHeaderLen(packet)
+            if (proto == 6 && n >= ipHL + 4) {
+                sport = PacketUtils.parseTcpSrcPort(packet, ipHL)
+                dport = PacketUtils.parseTcpDstPort(packet, ipHL)
+            } else if (proto == 17 && n >= ipHL + 4) {
+                sport = PacketUtils.parseUdpSrcPort(packet, ipHL)
+                dport = PacketUtils.parseUdpDstPort(packet, ipHL)
+            } else {
+                sport = -1; dport = -1
+            }
+        } else {
+            // IPv6 или битый пакет — пробуем достать хоть что-то
+            srcIp = if (n >= 24) bytesToIpv6Short(packet, 8) else "?"
+            dstIp = if (n >= 40) bytesToIpv6Short(packet, 24) else "?"
+            proto = if (n >= 7) packet[6].toInt() and 0xFF else -1
+            sport = -1; dport = -1
+        }
+    
+        val key = "$reason|$srcIp:$sport->$dstIp:$dport|proto=$proto"
+        val now = System.currentTimeMillis()
+        val prev = droppedLogThrottle[key] ?: 0L
+        if (now - prev < DROPPED_LOG_INTERVAL_MS) return
+        droppedLogThrottle[key] = now
+        if (droppedLogThrottle.size > 200) {
+            // чистим старые записи, чтобы не течь
+            val cutoff = now - DROPPED_LOG_INTERVAL_MS * 4
+            droppedLogThrottle.entries.removeAll { it.value < cutoff }
+        }
+    
+        log("DROP [$reason] $srcIp:$sport -> $dstIp:$dport proto=$proto len=$n")
+    }
+    
+    // Компактный IPv6 для логов (без полного InetAddress)
+    private fun bytesToIpv6Short(buf: ByteArray, offset: Int): String {
+        if (offset + 16 > buf.size) return "?"
+        val sb = StringBuilder()
+        for (i in 0 until 8) {
+            if (i > 0) sb.append(':')
+            val hi = buf[offset + i * 2].toInt() and 0xFF
+            val lo = buf[offset + i * 2 + 1].toInt() and 0xFF
+            sb.append(Integer.toHexString((hi shl 8) or lo))
+        }
+        return sb.toString()
     }
 }
