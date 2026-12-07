@@ -1,6 +1,5 @@
 package com.zapret.droid.ui
 
-import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.text.Editable
@@ -17,7 +16,6 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.button.MaterialButton
-import com.google.android.material.switchmaterial.SwitchMaterial
 import com.zapret.droid.R
 import java.util.Locale
 
@@ -27,7 +25,6 @@ class AppSelectActivity : AppCompatActivity() {
     private lateinit var adapter: AppAdapter
     private lateinit var rvApps: RecyclerView
     private lateinit var etSearch: EditText
-    private lateinit var switchSystem: SwitchMaterial
 
     private var allApps: List<AppInfoItem> = emptyList()
 
@@ -42,20 +39,13 @@ class AppSelectActivity : AppCompatActivity() {
 
         rvApps = findViewById(R.id.rvApps)
         etSearch = findViewById(R.id.etSearch)
-        switchSystem = findViewById(R.id.switchSystem)
 
         val selected = prefs.getStringSet("selected_apps", emptySet())?.toMutableSet() ?: mutableSetOf()
 
-        allApps = loadApps(includeSystem = switchSystem.isChecked)
+        allApps = loadApps()
         adapter = AppAdapter(allApps, selected) { }
         rvApps.layoutManager = LinearLayoutManager(this)
         rvApps.adapter = adapter
-
-        switchSystem.setOnCheckedChangeListener { _, checked ->
-            allApps = loadApps(includeSystem = checked)
-            adapter.updateData(allApps)
-            adapter.filter(etSearch.text?.toString() ?: "")
-        }
 
         etSearch.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -75,21 +65,15 @@ class AppSelectActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadApps(includeSystem: Boolean): List<AppInfoItem> {
+    private fun loadApps(): List<AppInfoItem> {
         val pm = packageManager
         val result = mutableListOf<AppInfoItem>()
-        val apps = pm.getInstalledApplications(PackageManager.GET_META_DATA)
+
+        // Берём ВСЁ, что вообще установлено в системе
+        val apps = pm.getInstalledApplications(0)
+
         for (app in apps) {
             if (app.packageName == packageName) continue
-
-            val hasActivity = try {
-                pm.getPackageInfo(app.packageName, PackageManager.GET_ACTIVITIES)
-                    .activities?.isNotEmpty() == true
-            } catch (_: Exception) { false }
-            if (!hasActivity) continue
-
-            val isSystem = (app.flags and ApplicationInfo.FLAG_SYSTEM) != 0
-            if (!includeSystem && isSystem) continue
 
             val label = try {
                 pm.getApplicationLabel(app).toString()
@@ -103,7 +87,10 @@ class AppSelectActivity : AppCompatActivity() {
 
             result.add(AppInfoItem(label, app.packageName, icon))
         }
-        return result.sortedBy { it.label.lowercase(Locale.getDefault()) }
+
+        return result
+            .distinctBy { it.packageName }
+            .sortedBy { it.label.lowercase(Locale.getDefault()) }
     }
 
     data class AppInfoItem(
