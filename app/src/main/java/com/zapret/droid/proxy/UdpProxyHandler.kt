@@ -11,9 +11,6 @@ import java.util.concurrent.ConcurrentHashMap
 class UdpProxyHandler(
     private val vpnService: VpnService,
     private val strategy: Strategy,
-    // FIX protect(): true только если НАШ процесс реально в VPN.
-    // В текущей архитектуре (addAllowedApplication(selected) без нашего пакета,
-    // либо addDisallowedApplication(packageName)) наш процесс вне VPN → false → protect() не нужен.
     private val ourAppInVpn: Boolean,
     private val onLog: (String) -> Unit
 ) {
@@ -81,29 +78,26 @@ class UdpProxyHandler(
             17
         )
 
-        var session = sessions.getOrPut(key) {
-            createSession(key, srcIp, dstIp, srcPort, dstPort, writeTun, useDpi = true)
-        }
-        if (session.isClosed) {
-            sessions.remove(key, session)
-            session = sessions.getOrPut(key) {
-                createSession(key, srcIp, dstIp, srcPort, dstPort, writeTun, useDpi = true)
+        // FIX: getOrPut + createSession могла закешировать dead-сессию.
+        // createSession теперь возвращает null при неудаче — не кешируем.
+        val session = getOrCreateSession(sessions, key, srcIp, dstIp, srcPort, dstPort, writeTun, useDpi = true)
+            ?: run {
+                onLog("UDP session create failed ${key.dstIp}:${key.dstPort} — packet dropped")
+                return
             }
-        }
         session.lastActivity = System.currentTimeMillis()
 
         val dstAddr = InetSocketAddress(key.dstIp, key.dstPort)
-        val currentSession = session
         val bypass = DpiBypass(strategy)
 
         scope.launch {
             try {
                 var fakeTtlOk = true
-                val sent = currentSession.withSocket { sock ->
+                val sent = session.withSocket { sock ->
                     fakeTtlOk = bypass.applyOnUdpSend(sock, dstAddr, payload)
                 }
-                if (!fakeTtlOk && !currentSession.fakeTtlUnavailableLogged) {
-                    currentSession.fakeTtlUnavailableLogged = true
+                if (!fakeTtlOk && !session.fakeTtlUnavailableLogged) {
+                    session.fakeTtlUnavailableLogged = true
                     onLog("UDP fake disabled (TTL unavailable) ${key.dstIp}:${key.dstPort}")
                 }
                 if (!sent) {
@@ -113,11 +107,46 @@ class UdpProxyHandler(
                 throw e
             } catch (e: Exception) {
                 onLog("UDP send error ${key.dstIp}:${key.dstPort} - ${e.message}")
-                if (sessions.remove(key, currentSession)) {
-                    currentSession.close()
+                if (sessions.remove(key, session)) {
+                    session.close()
                 }
             }
         }
+    }
+
+    /**
+     * FIX: атомарное создание сессии без кеширования dead-сессии.
+     * Если createSession вернул null — не кладём в map, повторная попытка
+     * на следующем пакете.
+     */
+    private fun getOrCreateSession(
+        map: ConcurrentHashMap<ConnectionKey, UdpSession>,
+        key: ConnectionKey,
+        srcIp: ByteArray,
+        dstIp: ByteArray,
+        srcPort: Int,
+        dstPort: Int,
+        writeTun: (ByteArray) -> Unit,
+        useDpi: Boolean
+    ): UdpSession? {
+        // Быстрый путь: уже есть живая сессия.
+        map[key]?.let { existing ->
+            if (!existing.isClosed) return existing
+            map.remove(key, existing)
+        }
+        // Медленный путь: создаём.
+        val created = createSession(key, srcIp, dstIp, srcPort, dstPort, writeTun, useDpi) ?: return null
+        val prev = map.putIfAbsent(key, created)
+        if (prev != null && !prev.isClosed) {
+            // Гонка: кто-то успел раньше — закрываем свою.
+            created.close()
+            return prev
+        }
+        if (prev != null && prev.isClosed) {
+            map.remove(key, prev)
+            map.putIfAbsent(key, created)
+        }
+        return created
     }
 
     private fun isTargetPort(port: Int): Boolean {
@@ -139,23 +168,18 @@ class UdpProxyHandler(
             17
         )
 
-        var session = passthroughSessions.getOrPut(key) {
-            createSession(key, srcIp, dstIp, srcPort, dstPort, writeTun, useDpi = false)
-        }
-        if (session.isClosed) {
-            passthroughSessions.remove(key, session)
-            session = passthroughSessions.getOrPut(key) {
-                createSession(key, srcIp, dstIp, srcPort, dstPort, writeTun, useDpi = false)
+        val session = getOrCreateSession(passthroughSessions, key, srcIp, dstIp, srcPort, dstPort, writeTun, useDpi = false)
+            ?: run {
+                onLog("UDP passthrough session create failed ${key.dstIp}:${key.dstPort}")
+                return
             }
-        }
         session.lastActivity = System.currentTimeMillis()
 
         val dstAddr = InetSocketAddress(key.dstIp, key.dstPort)
-        val currentSession = session
 
         scope.launch {
             try {
-                val sent = currentSession.withSocket { sock ->
+                val sent = session.withSocket { sock ->
                     sock.send(DatagramPacket(payload, payload.size, dstAddr))
                 }
                 if (!sent) {
@@ -165,13 +189,16 @@ class UdpProxyHandler(
                 throw e
             } catch (e: Exception) {
                 onLog("UDP passthrough send error ${key.dstIp}:${key.dstPort} - ${e.message}")
-                if (passthroughSessions.remove(key, currentSession)) {
-                    currentSession.close()
+                if (passthroughSessions.remove(key, session)) {
+                    session.close()
                 }
             }
         }
     }
 
+    /**
+     * FIX: возвращает null при неудаче (не dead-сессию).
+     */
     private fun createSession(
         key: ConnectionKey,
         srcIp: ByteArray,
@@ -180,9 +207,7 @@ class UdpProxyHandler(
         dstPort: Int,
         writeTun: (ByteArray) -> Unit,
         useDpi: Boolean
-    ): UdpSession {
-        // FIX protect(): если наш процесс НЕ в VPN — protect() не нужен,
-        // сокет и так идёт в underlying. Если в VPN — protect() обязателен.
+    ): UdpSession? {
         val sock: DatagramSocket? = if (ourAppInVpn) {
             ProtectUtils.createProtectedUdpSocket(vpnService)
         } else {
@@ -191,14 +216,12 @@ class UdpProxyHandler(
             } catch (_: Exception) { null }
         }
 
-        val safeSock = sock ?: run {
+        if (sock == null) {
             onLog("UDP socket create failed for ${key.dstIp}:${key.dstPort} — session skipped")
-            val dead = DatagramSocket()
-            try { dead.close() } catch (_: Exception) {}
-            return UdpSession(key, dead).also { it.close() }
+            return null
         }
 
-        val session = UdpSession(key, safeSock)
+        val session = UdpSession(key, sock)
         val map = if (useDpi) sessions else passthroughSessions
 
         val job = scope.launch {
@@ -207,7 +230,7 @@ class UdpProxyHandler(
                 val pkt = DatagramPacket(buf, buf.size)
                 val data: ByteArray
                 try {
-                    withContext(Dispatchers.IO) { safeSock.receive(pkt) }
+                    withContext(Dispatchers.IO) { sock.receive(pkt) }
                     if (!isSameEndpoint(pkt, dstIp, dstPort)) continue
                     data = pkt.data.copyOf(pkt.length)
                 } catch (e: CancellationException) {
