@@ -217,19 +217,21 @@ object StrategyPresets {
     val GOOGLE_IP_ZERO_ALT_2 = Strategy(
         id = "google_ip_zero__alt_2",
         name = "Google IP-ID Zero ALT 2",
-        description = "[12.26 Work] Обнуляет IP ID для обхода Google/YouTube IP-фингерпринтинга",
+        description = "[12.26 Work] FAKE + SPLIT (не disorder) + RND TLS. fakeTtl=3, splitPos=POS_2",
         dpiDesync = listOf(DesyncMethod.FAKE, DesyncMethod.FAKEDSPLIT),
         fooling = listOf(FoolingMethod.BADSEQ),
         badseqIncrement = 2,
         fakeTlsMod = FakeTlsMod.RND,
-        splitPos = SplitPos.POS_1,
+        splitPos = SplitPos.POS_2,
+        fakeTtl = 3,
         ipIdZero = true,
         dpiDesyncRepeats = 8,
         services = listOf(Service.YOUTUBE, Service.GOOGLE)
     )
 
     val ALL: List<Strategy> = listOf(
-        GENERAL, GOOGLE_IP_ZERO_ALT_2,
+        GOOGLE_IP_ZERO_ALT_2,
+        GENERAL,
         ALT1, ALT2, ALT3, ALT4, ALT5,
         ALT6, ALT7, ALT8, ALT9, ALT10,
         ALT11, ALT12,
