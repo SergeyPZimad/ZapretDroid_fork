@@ -36,8 +36,6 @@ class TcpProxyHandler(
     private val RTO_MS = 200L
     private val MAX_RTO_MS = 2_000L
     private val WINDOW_WAIT_MS = 5_000L
-
-    // FIX: таймаут неактивной TCP-сессии
     private val SESSION_IDLE_TIMEOUT_MS = 120_000L
 
     class TcpSession(
@@ -167,22 +165,19 @@ class TcpProxyHandler(
     }
 
     /**
-     * FIX: если ack > serverSeq (клиент ACK-нул больше, чем мы отправили —
-     * гонка/битый ACK), НЕ делаем return, а очищаем всё и подтягиваем
-     * serverSeqAcked к ack. Иначе unackedServer не чистится никогда →
-     * окно растёт → forwardServerToClient встаёт в window stall.
+     * FIX: если ack > serverSeq — чистим окно, но НЕ двигаем serverSeq вперёд.
+     * Иначе следующие данные сервера получат неверный seq, клиент их дропнет,
+     * и соединение «повиснет» → ERR_CONNECTION_CLOSED.
      */
     private fun handleClientAck(session: TcpSession, ack: Long) {
         synchronized(session.lock) {
             if (seqLessEq(ack, session.serverSeqAcked)) return
 
-            // Если ack «перепрыгнул» serverSeq — считаем, что сервер всё отправил,
-            // и клиент ACK-нул всё. Чистим полностью.
             if (seqLess(session.serverSeq, ack)) {
+                // ACK «впереди» — чистим накопленное, но seq не двигаем.
                 session.unackedServer.clear()
                 session.unackedServerBytes = 0
                 session.serverSeqAcked = ack
-                session.serverSeq = ack
                 return
             }
 
@@ -281,10 +276,6 @@ class TcpProxyHandler(
         }
     }
 
-    /**
-     * FIX: ограничение writeQueue, чтобы не было OOM, пока connect() в процессе
-     * и клиент шлёт много данных.
-     */
     private fun enqueueWriteLocked(session: TcpSession, data: ByteArray) {
         if (data.isEmpty()) return
         if (session.writeQueueBytes + data.size > MAX_WRITE_QUEUE_BYTES) {
@@ -414,8 +405,6 @@ class TcpProxyHandler(
             var sock: Socket? = null
             try {
                 sock = Socket()
-                // FIX: если protect() не удался — НЕ абортим RST, а идём без protect.
-                // Это лучше, чем полностью убить TCP (прежнее поведение давало RST на все соединения).
                 if (ourAppInVpn) {
                     if (!ProtectUtils.protectTcp(vpnService, sock)) {
                         logProtectFail(key.dstIp, key.dstPort)
@@ -655,9 +644,6 @@ class TcpProxyHandler(
         session.rtxJob?.cancel()
     }
 
-    /**
-     * FIX: чистка «мёртвых» TCP-сессий по таймауту.
-     */
     fun cleanup() {
         val now = System.currentTimeMillis()
         val toClose = ArrayList<TcpSession>()
