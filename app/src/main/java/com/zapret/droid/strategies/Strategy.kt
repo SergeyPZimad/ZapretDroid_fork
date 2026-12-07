@@ -5,7 +5,7 @@ data class Strategy(
     val name: String,
     val description: String,
     val tcpPorts: List<Int> = listOf(80, 443, 2053, 2083, 2087, 2096, 8443),
-    val udpPorts: List<Int> = listOf(443),
+    val udpPorts: List<Int> = listOf(443, 53),
     val dpiDesync: List<DesyncMethod> = listOf(DesyncMethod.FAKE),
     val dpiDesyncRepeats: Int = 6,
     val splitPos: SplitPos = SplitPos.POS_1,
