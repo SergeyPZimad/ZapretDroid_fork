@@ -17,9 +17,6 @@ import kotlin.math.min
 class TcpProxyHandler(
     private val vpnService: VpnService,
     private val strategy: Strategy,
-    // FIX protect(): true только если НАШ процесс реально в VPN (т.е. мы добавили себя в allowed).
-    // В текущей архитектуре (addAllowedApplication(selected) или addDisallowedApplication(packageName))
-    // наш процесс вне VPN → false → protect() не вызываем.
     private val ourAppInVpn: Boolean,
     private val onLog: (String) -> Unit
 ) {
@@ -281,7 +278,13 @@ class TcpProxyHandler(
                         out.flush()
                     }
                 } catch (e: Exception) {
-                    onLog("TCP write error ${session.key.dstIp}:${session.key.dstPort} - ${e.message}")
+                    // Broken pipe / reset — сервер закрыл соединение. Это НЕ ошибка
+                    // нашего кода, а штатное закрытие. Логируем тихо и рвём сессию
+                    // без спама, только один раз.
+                    val msg = e.message ?: e.javaClass.simpleName
+                    if (!session.closed.get()) {
+                        onLog("TCP write closed ${session.key.dstIp}:${session.key.dstPort} - $msg")
+                    }
                     closeSession(session)
                     return
                 }
@@ -305,9 +308,6 @@ class TcpProxyHandler(
         scope.launch {
             try {
                 val realSocket = Socket()
-                // FIX protect(): вызываем protect() только если НАШ процесс реально в VPN.
-                // При addAllowedApplication(selected) наш процесс НЕ в VPN → protect() вернул бы false,
-                // но это не ошибка: сокет и так идёт в underlying-сеть.
                 if (ourAppInVpn && !ProtectUtils.protectTcp(vpnService, realSocket)) {
                     logProtectFail(key.dstIp, key.dstPort)
                     try { realSocket.close() } catch (_: Exception) {}
@@ -468,8 +468,6 @@ class TcpProxyHandler(
             }
         }
     }
-
-    // -------- Passthrough (useDpi = false) --------
 
     private fun passthroughTcp(
         key: ConnectionKey,
