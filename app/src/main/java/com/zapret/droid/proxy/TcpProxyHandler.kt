@@ -24,11 +24,9 @@ class TcpProxyHandler(
     private val tunWriteMutex = Mutex()
     private val secureRandom = SecureRandom()
 
-    // Rate-limit для логов protect()
     private val lastProtectFailLog = AtomicLong(0)
     private val PROTECT_FAIL_LOG_INTERVAL_MS = 10_000L
 
-    // Ограничения и тайминги
     private val MAX_UNACKED_SERVER_BYTES = 256 * 1024
     private val MAX_PENDING_CLIENT_BYTES = 256 * 1024
     private val MAX_PENDING_CLIENT_PACKETS = 128
@@ -38,26 +36,25 @@ class TcpProxyHandler(
 
     class TcpSession(
         val key: ConnectionKey,
-        @Volatile var clientSeq: Long,       // следующий ожидаемый seq от клиента
-        @Volatile var serverSeq: Long,       // следующий seq для отправки клиенту
-        @Volatile var serverSeqAcked: Long,  // подтверждённый клиентом seq
+        @Volatile var clientSeq: Long,
+        @Volatile var serverSeq: Long,
+        @Volatile var serverSeqAcked: Long,
         @Volatile var state: State,
-        val realSocket: Socket? = null
+        val realSocket: Socket? = null,
+        val useDpi: Boolean = true          // п.5
     ) {
         val closed = AtomicBoolean(false)
+        val dpiApplied = AtomicBoolean(false) // п.4: применять DpiBypass только на первом чанке
         var rxJob: Job? = null
         var rtxJob: Job? = null
         var txJob: Job? = null
 
-        // Данные клиента вне порядка (seq -> payload)
         val pendingClient = TreeMap<Long, ByteArray>()
         var pendingClientBytes = 0
 
-        // Отправленные, но не подтверждённые клиентом данные (seq -> payload)
         val unackedServer = TreeMap<Long, ByteArray>()
         var unackedServerBytes = 0
 
-        // Очередь на запись в реальный сокет (упорядоченные непрерывные данные клиента)
         val writeQueue = ArrayDeque<ByteArray>()
         var writeQueueBytes = 0
 
@@ -65,8 +62,6 @@ class TcpProxyHandler(
     }
 
     enum class State { SYN_RECEIVED, ESTABLISHED, CLOSING, CLOSED }
-
-    // -------- Утилиты seq --------
 
     private fun seqLess(a: Long, b: Long): Boolean =
         ((a - b) and 0xFFFFFFFFL) > 0x7FFFFFFFL
@@ -88,8 +83,6 @@ class TcpProxyHandler(
         }
     }
 
-    // -------- Точка входа --------
-
     fun handlePacket(buf: ByteArray, writeTun: (ByteArray) -> Unit) {
         val ipHL = PacketUtils.parseIpHeaderLen(buf)
         val dstPort = PacketUtils.parseTcpDstPort(buf, ipHL)
@@ -108,9 +101,8 @@ class TcpProxyHandler(
             6
         )
 
-        // Не наш порт — passthrough
         if (dstPort !in strategy.tcpPorts) {
-            passthroughTcp(key, buf, srcIp, dstIp, srcPort, dstPort, seq, ack, flags, payload, writeTun)
+            passthroughTcp(key, srcIp, dstIp, srcPort, dstPort, seq, ack, flags, payload, writeTun)
             return
         }
 
@@ -156,12 +148,10 @@ class TcpProxyHandler(
         }
     }
 
-    // -------- ACK от клиента --------
-
     private fun handleClientAck(session: TcpSession, ack: Long) {
         synchronized(session.lock) {
             if (seqLessEq(ack, session.serverSeqAcked)) return
-            if (seqLess(session.serverSeq, ack)) return  // ACK за пределами отправленного
+            if (seqLess(session.serverSeq, ack)) return
             val toRemove = ArrayList<Long>()
             for ((s, data) in session.unackedServer) {
                 val end = seqAdd(s, data.size)
@@ -175,8 +165,6 @@ class TcpProxyHandler(
         }
     }
 
-    // -------- Данные клиента --------
-
     private fun handleClientData(
         session: TcpSession,
         seq: Long,
@@ -188,7 +176,7 @@ class TcpProxyHandler(
         writeTun: (ByteArray) -> Unit
     ) {
         if (session.closed.get()) return
-        val sock = session.realSocket ?: return
+        session.realSocket ?: return
 
         val ackNow: Long
         synchronized(session.lock) {
@@ -200,7 +188,6 @@ class TcpProxyHandler(
                 seqLess(seq, session.clientSeq) -> {
                     val end = seqAdd(seq, payload.size)
                     if (seqLess(session.clientSeq, end)) {
-                        // Частичное перекрытие — отрезаем уже принятое
                         val overlap = ((session.clientSeq - seq) and 0xFFFFFFFFL).toInt()
                         if (overlap in 1 until payload.size) {
                             val trimmed = payload.copyOfRange(overlap, payload.size)
@@ -208,10 +195,8 @@ class TcpProxyHandler(
                             session.clientSeq = seqAdd(session.clientSeq, trimmed.size)
                         }
                     }
-                    // иначе — полный дубликат, игнор
                 }
                 else -> {
-                    // out-of-order
                     val gap = (seq - session.clientSeq) and 0xFFFFFFFFL
                     if (gap in 1 until MAX_PENDING_CLIENT_BYTES.toLong()) {
                         if (session.pendingClientBytes + payload.size <= MAX_PENDING_CLIENT_BYTES &&
@@ -225,7 +210,6 @@ class TcpProxyHandler(
                 }
             }
 
-            // Продвигаем непрерывный префикс из out-of-order буфера
             while (true) {
                 val entry = session.pendingClient.firstEntry() ?: break
                 if (entry.key == session.clientSeq) {
@@ -243,7 +227,6 @@ class TcpProxyHandler(
             ackNow = session.clientSeq
         }
 
-        // ACK клиенту
         scope.launch {
             try {
                 val ackPkt = PacketUtils.buildIpTcpPacket(
@@ -264,11 +247,13 @@ class TcpProxyHandler(
         session.writeQueueBytes += data.size
     }
 
-    // -------- Обработчик очереди на запись в сокет --------
+    // -------- п.4: DpiBypass на первом чанке --------
 
     private suspend fun writeQueueLoop(session: TcpSession) {
         val sock = session.realSocket ?: return
         val out = try { sock.getOutputStream() } catch (_: Exception) { return }
+        val bypass = DpiBypass(strategy)
+
         try {
             while (!session.closed.get() && currentCoroutineContext().isActive) {
                 val chunk: ByteArray? = synchronized(session.lock) {
@@ -284,8 +269,13 @@ class TcpProxyHandler(
                     continue
                 }
                 try {
-                    out.write(chunk)
-                    out.flush()
+                    if (session.useDpi && session.dpiApplied.compareAndSet(false, true)) {
+                        // п.4: первый чанк — через DpiBypass
+                        bypass.applyOnConnect(sock, chunk, out)
+                    } else {
+                        out.write(chunk)
+                        out.flush()
+                    }
                 } catch (e: Exception) {
                     onLog("TCP write error ${session.key.dstIp}:${session.key.dstPort} - ${e.message}")
                     closeSession(session)
@@ -295,7 +285,7 @@ class TcpProxyHandler(
         } catch (_: Exception) {}
     }
 
-    // -------- SYN --------
+    // -------- п.5: useDpi в handleSyn --------
 
     private fun handleSyn(
         key: ConnectionKey,
@@ -310,7 +300,6 @@ class TcpProxyHandler(
         scope.launch {
             try {
                 val realSocket = Socket()
-                // protect() должен вызываться ДО connect(); bind не нужен.
                 if (!vpnService.protect(realSocket)) {
                     logProtectFail(key.dstIp, key.dstPort)
                     try { realSocket.close() } catch (_: Exception) {}
@@ -333,7 +322,8 @@ class TcpProxyHandler(
                     serverSeq = seqAdd(serverIsn, 1),
                     serverSeqAcked = seqAdd(serverIsn, 1),
                     state = State.SYN_RECEIVED,
-                    realSocket = realSocket
+                    realSocket = realSocket,
+                    useDpi = useDpi
                 )
                 activeConnections[key] = session
 
@@ -349,16 +339,9 @@ class TcpProxyHandler(
 
                 synchronized(session.lock) { session.state = State.ESTABLISHED }
 
-                // Запускаем фоновые задачи
                 session.txJob = launch { writeQueueLoop(session) }
                 session.rxJob = launch { forwardServerToClient(session, srcIp, dstIp, srcPort, dstPort, writeTun) }
                 session.rtxJob = launch { retransmitLoop(session, srcIp, dstIp, srcPort, dstPort, writeTun) }
-
-                // Для DPI-обхода: если клиент шлёт ClientHello в SYN — обработаем в first data.
-                // Первый payload от клиента пройдёт через обычный путь handleClientData →
-                // writeQueueLoop. DPI-обход применяется в DpiBypass.applyOnConnect внутри
-                // writeQueueLoop? Здесь мы этого не делаем, чтобы не усложнять; DPI-манипуляции
-                // применяются на уровне отправки в сокет (см. примечание в конце).
             } catch (e: Exception) {
                 onLog("Connect failed to ${key.dstIp}:${key.dstPort} - ${e.message}")
                 val rst = PacketUtils.buildIpTcpPacket(
@@ -371,8 +354,6 @@ class TcpProxyHandler(
             }
         }
     }
-
-    // -------- Сервер -> клиент --------
 
     private suspend fun forwardServerToClient(
         session: TcpSession,
@@ -410,7 +391,6 @@ class TcpProxyHandler(
                 )
                 writeTunSafe(writeTun, dataPkt)
 
-                // Управление окном: не даём unackedServer расти бесконечно
                 var waited = 0L
                 while (!session.closed.get() &&
                     session.unackedServerBytes > MAX_UNACKED_SERVER_BYTES &&
@@ -438,8 +418,6 @@ class TcpProxyHandler(
         writeTunSafe(writeTun, finPkt)
         try { sock.close() } catch (_: Exception) {}
     }
-
-    // -------- Ретрансмиссия (go-back-N) --------
 
     private suspend fun retransmitLoop(
         session: TcpSession,
@@ -479,11 +457,10 @@ class TcpProxyHandler(
         }
     }
 
-    // -------- Passthrough для неперехваченных TCP-портов --------
+    // -------- Passthrough (useDpi = false) --------
 
     private fun passthroughTcp(
         key: ConnectionKey,
-        buf: ByteArray,
         srcIp: ByteArray,
         dstIp: ByteArray,
         srcPort: Int,
@@ -494,13 +471,11 @@ class TcpProxyHandler(
         payload: ByteArray,
         writeTun: (ByteArray) -> Unit
     ) {
-        // Если соединения ещё нет — только SYN создаёт сессию
         val existing = activeConnections[key]
         if (existing == null) {
             if (flags and PacketUtils.FLAG_SYN != 0 && flags and PacketUtils.FLAG_ACK == 0) {
                 handleSyn(key, seq, srcIp, dstIp, srcPort, dstPort, writeTun, useDpi = false)
             } else {
-                // Пакет без сессии — RST
                 scope.launch {
                     try {
                         val rst = PacketUtils.buildIpTcpPacket(
@@ -516,7 +491,6 @@ class TcpProxyHandler(
             return
         }
 
-        // Существующая passthrough-сессия — обрабатываем как обычную
         if (flags and PacketUtils.FLAG_RST != 0) {
             activeConnections.remove(key)
             closeSession(existing)
@@ -534,8 +508,6 @@ class TcpProxyHandler(
         }
     }
 
-    // -------- Закрытие / отзыв VPN --------
-
     private fun closeSession(session: TcpSession) {
         if (!session.closed.compareAndSet(false, true)) return
         session.state = State.CLOSED
@@ -546,7 +518,6 @@ class TcpProxyHandler(
         session.rtxJob?.cancel()
     }
 
-    /** Вызывать из ZapretVpnService.onRevoke(): VPN отозван, protect-сокеты больше не валидны. */
     fun onVpnRevoked() {
         onLog("VPN revoked — closing all TCP sessions")
         activeConnections.values.forEach { closeSession(it) }
