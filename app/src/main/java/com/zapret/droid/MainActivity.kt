@@ -15,6 +15,7 @@ import com.google.android.material.switchmaterial.SwitchMaterial
 import com.zapret.droid.service.ZapretVpnService
 import com.zapret.droid.strategies.Strategy
 import com.zapret.droid.strategies.StrategyPresets
+import com.zapret.droid.ui.AppSelectActivity
 import com.zapret.droid.ui.LogAdapter
 import com.zapret.droid.ui.StrategyAdapter
 
@@ -26,7 +27,9 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var btnToggle: MaterialButton
     private lateinit var btnTelegramConnect: MaterialButton
+    private lateinit var btnSelectApps: MaterialButton
     private lateinit var tvStatus: TextView
+    private lateinit var tvSelectedApps: TextView
     private lateinit var switchTelegram: SwitchMaterial
     private lateinit var switchAutostart: SwitchMaterial
     private lateinit var switchPassVpn: SwitchMaterial
@@ -44,6 +47,12 @@ class MainActivity : AppCompatActivity() {
         if (result.resultCode == RESULT_OK) startVpnService()
     }
 
+    private val appSelectLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { _ ->
+        updateSelectedAppsSummary()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -55,12 +64,13 @@ class MainActivity : AppCompatActivity() {
         setupStrategyList()
         setupLogList()
         setupClickListeners()
+        updateSelectedAppsSummary()
         updateStatusUi()
 
-       ZapretVpnService.onStateChanged = { running ->
-           runOnUiThread { updateStatusUi() }
-       }
-        
+        ZapretVpnService.onStateChanged = { running ->
+            runOnUiThread { updateStatusUi() }
+        }
+
         ZapretVpnService.onLogUpdate = { msg ->
             runOnUiThread {
                 logAdapter.addLog(msg)
@@ -72,7 +82,9 @@ class MainActivity : AppCompatActivity() {
     private fun initViews() {
         btnToggle = findViewById(R.id.btnToggle)
         btnTelegramConnect = findViewById(R.id.btnTelegramConnect)
+        btnSelectApps = findViewById(R.id.btnSelectApps)
         tvStatus = findViewById(R.id.tvStatus)
+        tvSelectedApps = findViewById(R.id.tvSelectedApps)
         switchTelegram = findViewById(R.id.switchTelegram)
         switchAutostart = findViewById(R.id.switchAutostart)
         switchPassVpn = findViewById(R.id.switchPassVpn)
@@ -105,7 +117,6 @@ class MainActivity : AppCompatActivity() {
         rvLogs.layoutManager = LinearLayoutManager(this)
         rvLogs.adapter = logAdapter
 
-        // Load existing logs
         if (ZapretVpnService.logBuffer.isNotEmpty()) {
             logAdapter.setLogs(ZapretVpnService.logBuffer.toList().reversed())
         }
@@ -132,7 +143,7 @@ class MainActivity : AppCompatActivity() {
 
         onlyYoutubeSwitch.setOnCheckedChangeListener { _, isChecked ->
             runOnUiThread {
-                if(!ZapretVpnService.isRunning) {
+                if (!ZapretVpnService.isRunning) {
                     prefs.edit().putBoolean("only_youtube", isChecked).apply()
                 }
                 updateStatusUi()
@@ -143,8 +154,21 @@ class MainActivity : AppCompatActivity() {
             openTelegramProxy()
         }
 
+        btnSelectApps.setOnClickListener {
+            appSelectLauncher.launch(Intent(this, AppSelectActivity::class.java))
+        }
+
         switchAutostart.setOnCheckedChangeListener { _, checked ->
             prefs.edit().putBoolean("autostart", checked).apply()
+        }
+    }
+
+    private fun updateSelectedAppsSummary() {
+        val saved = prefs.getStringSet("selected_apps", emptySet()) ?: emptySet()
+        tvSelectedApps.text = when {
+            saved.isEmpty() -> "Все приложения (по умолчанию)"
+            saved.size == 1 -> "Выбрано: 1 приложение"
+            else -> "Выбрано приложений: ${saved.size}"
         }
     }
 
@@ -159,12 +183,17 @@ class MainActivity : AppCompatActivity() {
 
     private fun startVpnService() {
         ZapretVpnService.log("Запуск стратегии: ${selectedStrategy.name} (${selectedStrategy.id})")
+        val selectedApps = prefs.getStringSet("selected_apps", emptySet()) ?: emptySet()
         val intent = Intent(this, ZapretVpnService::class.java).apply {
             action = ZapretVpnService.ACTION_START
             putExtra(ZapretVpnService.EXTRA_STRATEGY_ID, selectedStrategy.id)
             putExtra(ZapretVpnService.EXTRA_TELEGRAM_ENABLED, switchTelegram.isChecked)
             putExtra(ZapretVpnService.EXTRA_ONLY_YOUTUBE, onlyYoutubeSwitch.isChecked)
             putExtra(ZapretVpnService.EXTRA_PASS_VPN, switchPassVpn.isChecked)
+            putStringArrayListExtra(
+                ZapretVpnService.EXTRA_SELECTED_APPS,
+                ArrayList(selectedApps)
+            )
         }
         startForegroundService(intent)
     }
@@ -188,23 +217,24 @@ class MainActivity : AppCompatActivity() {
         onlyYoutubeSwitch.isChecked = prefs.getBoolean("only_youtube", false)
         switchPassVpn.isChecked = switchPassVpnValue
         btnTelegramConnect.visibility = if (running && switchTelegram.isChecked)
-            android.view.View.VISIBLE else android.view.View.GONE
+            View.VISIBLE else View.GONE
+        btnSelectApps.isEnabled = !running
+        btnSelectApps.alpha = if (running) 0.5f else 1.0f
     }
 
     private fun openTelegramProxy() {
         val deepLink = "tg://proxy?server=127.0.0.1&port=1443&secret="
         try {
-            startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW,
-                android.net.Uri.parse(deepLink)))
+            startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(deepLink)))
         } catch (_: Exception) {
-            // Telegram не установлен — открыть t.me ссылку в браузере
-            startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW,
+            startActivity(Intent(Intent.ACTION_VIEW,
                 android.net.Uri.parse("https://t.me/proxy?server=127.0.0.1&port=1443&secret=")))
         }
     }
 
     override fun onResume() {
         super.onResume()
+        updateSelectedAppsSummary()
         updateStatusUi()
     }
 
