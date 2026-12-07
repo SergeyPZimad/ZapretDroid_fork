@@ -124,8 +124,8 @@ class TelegramWsProxy(
                 val addr = InetAddress.getByName(host)
 
                 raw = Socket()
-                // protect до connect — иначе маршрут уже привязан к VPN
-                if (!vpnService.protect(raw)) {
+                // FIX protect(): ретраи с backoff + unbound сокет до protect()
+                if (!ProtectUtils.protectTcp(vpnService, raw)) {
                     onLog("Telegram: protect() failed for $host")
                     try { raw.close() } catch (_: Exception) {}
                     raw = null
