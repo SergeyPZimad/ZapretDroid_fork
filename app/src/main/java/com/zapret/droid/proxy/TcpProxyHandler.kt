@@ -303,8 +303,18 @@ class TcpProxyHandler(
         scope.launch {
             try {
                 val realSocket = Socket()
+                val cm = getSystemService(android.content.Context.CONNECTIVITY_SERVICE)
+                    as android.net.ConnectivityManager
+                val active = cm.activeNetwork
+                val caps = active?.let { cm.getNetworkCapabilities(it) }
+                onLog("DIAG: selectedApps=${selectedApps.size} ourAppInVpn=${/*флаг*/} " +
+                      "activeNet=$active vpn=${caps?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)} " +
+                      "wifi=${caps?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)} " +
+                      "cell=${caps?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)}")
+                val ok = ProtectUtils.protectTcp(vpnService, realSocket)
+                onLog("DIAG: protect()=$ok for ${key.dstIp}:${key.dstPort}")
                 // FIX protect(): ретраи с backoff + unbound сокет до protect()
-                if (!ProtectUtils.protectTcp(vpnService, realSocket)) {
+                if (!ok) {
                     logProtectFail(key.dstIp, key.dstPort)
                     try { realSocket.close() } catch (_: Exception) {}
                     val rst = PacketUtils.buildIpTcpPacket(
