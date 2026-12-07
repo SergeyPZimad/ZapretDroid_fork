@@ -87,7 +87,10 @@ class ZapretVpnService : VpnService() {
         createNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification(strategy.name))
 
-        val ourAppInVpn = selectedApps.contains(packageName)
+        // FIX: мы ВСЕГДА исключаем себя из VPN (см. цикл ниже, continue для packageName).
+        // Значит ourAppInVpn = false, и protect() для наших сокетов НЕ нужен.
+        // Раньше здесь было selectedApps.contains(packageName) — неверно.
+        val ourAppInVpn = false
         log("ourAppInVpn=$ourAppInVpn selectedApps=${selectedApps.size}")
 
         val builder = Builder()
@@ -96,6 +99,8 @@ class ZapretVpnService : VpnService() {
             .addDnsServer("1.1.1.1")
             .addDnsServer("8.8.8.8")
             .addRoute("0.0.0.0", 0)
+            // FIX: только IPv4 — IPv6 не поддерживаем, пусть идёт напрямую.
+            .allowFamily(android.system.OsConstants.AF_INET)
             .setMtu(1400)
             .setBlocking(true)
 
@@ -120,7 +125,6 @@ class ZapretVpnService : VpnService() {
             return
         }
 
-        // FIX protect(): даём ConnectivityService применить VPN-маршруты
         try { Thread.sleep(150) } catch (_: InterruptedException) { }
 
         currentStrategyId = strategy.id
@@ -144,6 +148,7 @@ class ZapretVpnService : VpnService() {
             while (isActive) {
                 delay(10_000)
                 udpHandler?.cleanup()
+                tcpHandler?.cleanup()   // FIX: чистим и TCP
             }
         }
     }
@@ -185,8 +190,10 @@ class ZapretVpnService : VpnService() {
 
             val version = PacketUtils.parseIpVersion(packet)
             if (version != 4) {
+                // IPv6 не поддерживаем — с allowFamily(AF_INET) сюда не должно попадать,
+                // но на всякий случай дропаем.
                 logDropped("IPv$version unsupported", packet, n)
-                continue  // IPv6 not supported yet
+                continue
             }
 
             val protocol = PacketUtils.parseIpProtocol(packet)
@@ -257,7 +264,7 @@ class ZapretVpnService : VpnService() {
 
     private val droppedLogThrottle = HashMap<String, Long>()
     private val DROPPED_LOG_INTERVAL_MS = 5_000L
-    
+
     private fun logDropped(reason: String, packet: ByteArray, n: Int) {
         val version = (packet[0].toInt() and 0xFF) shr 4
         val srcIp: String
@@ -265,7 +272,7 @@ class ZapretVpnService : VpnService() {
         val proto: Int
         val sport: Int
         val dport: Int
-    
+
         if (version == 4 && n >= 20) {
             srcIp = PacketUtils.bytesToIp(PacketUtils.parseIpSrc(packet))
             dstIp = PacketUtils.bytesToIp(PacketUtils.parseIpDst(packet))
@@ -281,28 +288,25 @@ class ZapretVpnService : VpnService() {
                 sport = -1; dport = -1
             }
         } else {
-            // IPv6 или битый пакет — пробуем достать хоть что-то
             srcIp = if (n >= 24) bytesToIpv6Short(packet, 8) else "?"
             dstIp = if (n >= 40) bytesToIpv6Short(packet, 24) else "?"
             proto = if (n >= 7) packet[6].toInt() and 0xFF else -1
             sport = -1; dport = -1
         }
-    
+
         val key = "$reason|$srcIp:$sport->$dstIp:$dport|proto=$proto"
         val now = System.currentTimeMillis()
         val prev = droppedLogThrottle[key] ?: 0L
         if (now - prev < DROPPED_LOG_INTERVAL_MS) return
         droppedLogThrottle[key] = now
         if (droppedLogThrottle.size > 200) {
-            // чистим старые записи, чтобы не течь
             val cutoff = now - DROPPED_LOG_INTERVAL_MS * 4
             droppedLogThrottle.entries.removeAll { it.value < cutoff }
         }
-    
+
         log("DROP [$reason] $srcIp:$sport -> $dstIp:$dport proto=$proto len=$n")
     }
-    
-    // Компактный IPv6 для логов (без полного InetAddress)
+
     private fun bytesToIpv6Short(buf: ByteArray, offset: Int): String {
         if (offset + 16 > buf.size) return "?"
         val sb = StringBuilder()
