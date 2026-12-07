@@ -23,6 +23,11 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".ui.AppSelectActivity"
+            android:exported="false"
+            android:theme="@style/Theme.ZapretDroid" />
+
         <service
             android:name=".service.ZapretVpnService"
             android:exported="true"
