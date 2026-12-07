@@ -87,6 +87,9 @@ class ZapretVpnService : VpnService() {
         createNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification(strategy.name))
 
+        val ourAppInVpn = selectedApps.contains(packageName)
+        log("ourAppInVpn=$ourAppInVpn selectedApps=${selectedApps.size}")
+
         val builder = Builder()
             .setSession("ZapretDroid")
             .addAddress("10.0.0.1", 30)
@@ -102,6 +105,7 @@ class ZapretVpnService : VpnService() {
                 if (pkg == packageName) continue
                 try {
                     builder.addAllowedApplication(pkg)
+                    log("Добавили пакет $pkg")
                 } catch (e: Exception) {
                     log("Не удалось добавить пакет $pkg: ${e.message}")
                 }
@@ -122,12 +126,6 @@ class ZapretVpnService : VpnService() {
         currentStrategyId = strategy.id
         tunClosed = false
         setRunning(true)
-
-        // FIX protect(): наше приложение в VPN только если мы явно добавили себя в allowed.
-        // В текущей архитектуре — нет (либо disallowed нашего пакета, либо allowed только выбранных).
-        // Значит protect() НЕ нужен: сокеты нашего процесса и так идут в underlying-сеть.
-        val ourAppInVpn = selectedApps.contains(packageName)
-        log("ourAppInVpn=$ourAppInVpn selectedApps=${selectedApps.size}")
 
         tcpHandler = TcpProxyHandler(this, strategy, ourAppInVpn) { log(it) }
         udpHandler = UdpProxyHandler(this, strategy, ourAppInVpn) { log(it) }
