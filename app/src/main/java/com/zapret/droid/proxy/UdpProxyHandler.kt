@@ -45,7 +45,7 @@ class UdpProxyHandler(
 
     // Сессии с DPI-обходом (перехваченные порты)
     private val sessions = ConcurrentHashMap<ConnectionKey, UdpSession>()
-    // Passthrough-сессии (неперехваченные порты) — переиспользуются, а не создаются на каждый пакет
+    // Passthrough-сессии (неперехваченные порты + DNS) — переиспользуются
     private val passthroughSessions = ConcurrentHashMap<ConnectionKey, UdpSession>()
 
     private val SESSION_TIMEOUT_MS = 30_000L
@@ -57,6 +57,8 @@ class UdpProxyHandler(
 
     fun handlePacket(buf: ByteArray, writeTun: (ByteArray) -> Unit) {
         val ipHL = PacketUtils.parseIpHeaderLen(buf)
+        if (ipHL < 20 || buf.size < ipHL + 8) return
+
         val dstPort = PacketUtils.parseUdpDstPort(buf, ipHL)
 
         val srcIp = PacketUtils.parseIpSrc(buf)
@@ -64,8 +66,8 @@ class UdpProxyHandler(
         val srcPort = PacketUtils.parseUdpSrcPort(buf, ipHL)
         val payload = PacketUtils.parseUdpPayload(buf, ipHL)
 
-        // Порт не наш — passthrough через переиспользуемую сессию
-        if (!isTargetPort(dstPort)) {
+        // DNS и всё, что не наш target — passthrough без DpiBypass
+        if (dstPort == 53 || !isTargetPort(dstPort)) {
             passthroughUdp(srcIp, dstIp, srcPort, dstPort, payload, writeTun)
             return
         }
@@ -111,10 +113,12 @@ class UdpProxyHandler(
     }
 
     private fun isTargetPort(port: Int): Boolean {
-        return port in strategy.udpPorts || (port in 19294..19344) || (port in 50000..50100)
+        if (port == 53) return false
+        // Только то, что реально в конфиге стратегии или Discord media-диапазон.
+        return port in strategy.udpPorts || (port in 19294..19344)
     }
 
-    // -------- Passthrough с кэшем сессий (п.3) --------
+    // -------- Passthrough с кэшем сессий --------
 
     private fun passthroughUdp(
         srcIp: ByteArray,
@@ -174,7 +178,7 @@ class UdpProxyHandler(
         writeTun: (ByteArray) -> Unit,
         useDpi: Boolean
     ): UdpSession {
-        val sock = MulticastSocket()
+        val sock = DatagramSocket()
         vpnService.protect(sock)
 
         val session = UdpSession(key, sock)
@@ -218,6 +222,9 @@ class UdpProxyHandler(
 
     private fun isSameEndpoint(pkt: DatagramPacket, expectedIp: ByteArray, expectedPort: Int): Boolean {
         if (pkt.port != expectedPort) return false
+        // DNS-серверы (1.1.1.1 → 1.0.0.1 и т.п.) могут отвечать с другого адреса —
+        // для 53 принимаем любой IP.
+        if (expectedPort == 53) return true
         val addr = pkt.address ?: return false
         return addr.address.contentEquals(expectedIp)
     }
