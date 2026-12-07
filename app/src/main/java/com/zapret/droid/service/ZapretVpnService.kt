@@ -120,6 +120,7 @@ class ZapretVpnService : VpnService() {
         }
 
         currentStrategyId = strategy.id
+        tunClosed = false
         setRunning(true)
 
         tcpHandler = TcpProxyHandler(this, strategy) { log(it) }
