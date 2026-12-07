@@ -12,9 +12,10 @@ import javax.crypto.spec.SecretKeySpec
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
-// Telegram DPI bypass via WebSocket tunnel to kws*.web.telegram.org
 class TelegramWsProxy(
     private val vpnService: VpnService,
+    // FIX protect(): true только если НАШ процесс реально в VPN.
+    private val ourAppInVpn: Boolean,
     private val onLog: (String) -> Unit
 ) {
     companion object {
@@ -32,7 +33,6 @@ class TelegramWsProxy(
 
     private var serverSocket: ServerSocket? = null
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private val connectionPool = Collections.synchronizedMap(mutableMapOf<Int, List<WsConnection>>())
 
     suspend fun start() {
         try {
@@ -59,7 +59,6 @@ class TelegramWsProxy(
             val clientIn = client.getInputStream()
             val clientOut = client.getOutputStream()
 
-            // Read MTProto obfuscation handshake (64 bytes)
             val handshake = ByteArray(HANDSHAKE_SIZE)
             var read = 0
             while (read < HANDSHAKE_SIZE) {
@@ -70,14 +69,12 @@ class TelegramWsProxy(
                 read += n
             }
 
-            // Extract prekey (32 bytes at offset 8) and IV (16 bytes at offset 40)
             val prekey = handshake.copyOfRange(8, 40)
             val iv = handshake.copyOfRange(40, 56)
 
-            // AES-256-CTR decrypt bytes 56-64 to get DC id and proto tag
             val sha256 = MessageDigest.getInstance("SHA-256")
             sha256.update(prekey)
-            sha256.update(byteArrayOf(0x54, 0x47, 0x00, 0x00)) // "TG" + padding
+            sha256.update(byteArrayOf(0x54, 0x47, 0x00, 0x00))
             val key = sha256.digest()
 
             val cipher = Cipher.getInstance("AES/CTR/NoPadding")
@@ -90,18 +87,15 @@ class TelegramWsProxy(
 
             onLog("Telegram: client connected, DC=$dcId")
 
-            // Connect to Telegram WS server
             val wsConn = connectToTelegramWs(dcId) ?: run {
                 onLog("Telegram: failed to connect WS for DC$dcId")
                 client.close()
                 return
             }
 
-            // Re-init cipher for encryption of client→server stream
             val encCipher = Cipher.getInstance("AES/CTR/NoPadding")
             encCipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
 
-            // Bidirectional tunnel: client ↔ WS server
             val job1 = scope.launch { clientToWs(clientIn, wsConn, encCipher) }
             val job2 = scope.launch { wsToClient(wsConn, clientOut) }
 
@@ -115,7 +109,6 @@ class TelegramWsProxy(
         }
     }
 
-    // КРИТИЧНО: protect() ДО connect(), иначе сокет уйдёт в TUN → петля.
     private fun connectToTelegramWs(dcId: Int): WsConnection? {
         val hosts = DC_HOSTS[dcId] ?: return null
         for (host in hosts) {
@@ -124,8 +117,8 @@ class TelegramWsProxy(
                 val addr = InetAddress.getByName(host)
 
                 raw = Socket()
-                // FIX protect(): ретраи с backoff + unbound сокет до protect()
-                if (!ProtectUtils.protectTcp(vpnService, raw)) {
+                // FIX protect(): protect только если наш процесс реально в VPN
+                if (ourAppInVpn && !ProtectUtils.protectTcp(vpnService, raw)) {
                     onLog("Telegram: protect() failed for $host")
                     try { raw.close() } catch (_: Exception) {}
                     raw = null
@@ -218,8 +211,6 @@ class TelegramWsProxy(
         private val input: InputStream,
         private val output: OutputStream
     ) {
-        private val mask = ByteArray(4).also { Random().nextBytes(it) }
-
         fun sendBinaryFrame(data: ByteArray) {
             val frame = buildWsFrame(data, opcode = 0x02, masked = true)
             synchronized(output) {
@@ -254,7 +245,7 @@ class TelegramWsProxy(
                     payload[i] = (payload[i].toInt() xor maskBytes[i % 4].toInt()).toByte()
                 }
             }
-            if (opcode == 0x08) return null // close frame
+            if (opcode == 0x08) return null
             return payload
         }
 
