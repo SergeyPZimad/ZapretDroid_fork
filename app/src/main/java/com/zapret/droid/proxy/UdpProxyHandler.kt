@@ -25,6 +25,9 @@ class UdpProxyHandler(
         @Volatile private var closed = false
         @Volatile private var job: Job? = null
 
+        // Логируем отсутствие TTL один раз на сессию, чтобы не спамить
+        @Volatile var fakeTtlUnavailableLogged = false
+
         internal fun attachJob(j: Job) { job = j }
         val isClosed: Boolean get() = closed
 
@@ -95,8 +98,13 @@ class UdpProxyHandler(
 
         scope.launch {
             try {
+                var fakeTtlOk = true
                 val sent = currentSession.withSocket { sock ->
-                    bypass.applyOnUdpSend(sock, dstAddr, payload)
+                    fakeTtlOk = bypass.applyOnUdpSend(sock, dstAddr, payload)
+                }
+                if (!fakeTtlOk && !currentSession.fakeTtlUnavailableLogged) {
+                    currentSession.fakeTtlUnavailableLogged = true
+                    onLog("UDP fake disabled (TTL unavailable) ${key.dstIp}:${key.dstPort}")
                 }
                 if (!sent) {
                     onLog("UDP send skipped (session closed) ${key.dstIp}:${key.dstPort}")
@@ -178,7 +186,9 @@ class UdpProxyHandler(
         writeTun: (ByteArray) -> Unit,
         useDpi: Boolean
     ): UdpSession {
-        val sock = DatagramSocket()
+        // MulticastSocket наследует DatagramSocket и умеет setTimeToLive через публичный API,
+        // что делает выставление TTL для fake-пакетов надёжным на всех API уровнях.
+        val sock = MulticastSocket()
         vpnService.protect(sock)
 
         val session = UdpSession(key, sock)
