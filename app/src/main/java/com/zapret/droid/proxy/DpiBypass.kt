@@ -9,8 +9,25 @@ import java.net.Socket
 
 class DpiBypass(private val strategy: Strategy) {
 
-    fun applyOnConnect(socket: Socket, clientData: ByteArray, out: OutputStream) {
+    /**
+     * Применяет DPI-обход к первому пакету клиента (обычно TLS ClientHello).
+     *
+     * ВАЖНО про BADSEQ / ipIdZero:
+     *  - Реальные пакеты к серверу мы шлём через java.net.Socket, который НЕ даёт
+     *    контроля над TCP seq / IP ID. BADSEQ и ipIdZero физически не реализуемы
+     *    в socket-режиме — они имеют смысл только при прямой сборке пакетов в TUN
+     *    (как для SYN-ACK/RST в TcpProxyHandler). Поэтому здесь они — no-op,
+     *    о чём пишем в лог один раз на стратегию.
+     */
+    fun applyOnConnect(socket: Socket, clientData: ByteArray, out: OutputStream, log: (String) -> Unit = {}) {
         socket.tcpNoDelay = true
+
+        if (strategy.fooling.contains(FoolingMethod.BADSEQ)) {
+            log("[DPI] BADSEQ not supported in socket mode — ignored")
+        }
+        if (strategy.ipIdZero) {
+            log("[DPI] ipIdZero not supported in socket mode — ignored")
+        }
 
         val methods = strategy.dpiDesync
 
@@ -25,12 +42,13 @@ class DpiBypass(private val strategy: Strategy) {
                 sendHostFakeSplit(socket, out, clientData, getSplitPosition(clientData, strategy.splitPos))
 
             methods.contains(DesyncMethod.FAKE) && methods.contains(DesyncMethod.MULTISPLIT) -> {
-                sendFakePackets(socket, out)
+                sendFakePackets(socket, out, log)
                 sendSplitWithSeqovl(socket, out, clientData, getSplitPosition(clientData, strategy.splitPos))
             }
 
             methods.contains(DesyncMethod.FAKE) && methods.contains(DesyncMethod.FAKEDSPLIT) -> {
-                sendFakePackets(socket, out)
+                sendFakePackets(socket, out, log)
+                // FIX: sendDisorder больше НЕ ставит TTL=8 на реальный второй кусок.
                 sendDisorder(socket, out, clientData, getSplitPosition(clientData, strategy.splitPos))
             }
 
@@ -38,7 +56,7 @@ class DpiBypass(private val strategy: Strategy) {
                 sendSplitWithSeqovl(socket, out, clientData, getSplitPosition(clientData, strategy.splitPos))
 
             methods.contains(DesyncMethod.FAKE) -> {
-                sendFakePackets(socket, out)
+                sendFakePackets(socket, out, log)
                 out.write(clientData)
                 out.flush()
             }
@@ -52,9 +70,8 @@ class DpiBypass(private val strategy: Strategy) {
 
     /**
      * Отправляет UDP payload с DPI-обходом.
-     * @return true если удалось отправить fake-пакеты с TTL (или fake не требовался),
-     *         false если fake нужен, но TTL выставить не удалось — тогда fake НЕ отправлялся,
-     *         чтобы не долететь до реального сервера и не сломать QUIC.
+     * @return true если fake отправлены (или не требовались), false если fake нужен,
+     *         но TTL выставить не удалось — fake НЕ отправлялись.
      */
     fun applyOnUdpSend(socket: DatagramSocket, realDst: InetSocketAddress, payload: ByteArray): Boolean {
         var fakeSent = true
@@ -69,11 +86,9 @@ class DpiBypass(private val strategy: Strategy) {
                         socket.send(DatagramPacket(fakeData, fakeData.size, realDst))
                     } catch (_: Exception) {}
                 }
-                // восстанавливаем TTL, чтобы реальный пакет ушёл с нормальным TTL
                 setUdpTtl(socket, 64)
             } else {
-                // TTL выставить не удалось — fake-пакеты долетят до сервера и сломают QUIC.
-                // Лучше не отправлять их вообще.
+                // TTL не выставился — fake долетят до сервера и сломают QUIC.
                 fakeSent = false
             }
         }
@@ -82,20 +97,24 @@ class DpiBypass(private val strategy: Strategy) {
         return fakeSent
     }
 
-    private fun setTtl(socket: Socket, ttl: Int) {
-        try {
-            // Reflection-based IP_TTL for Android (no StandardSocketOptions available pre-API24)
+    /**
+     * @return true если TTL успешно выставлен.
+     */
+    private fun setTtl(socket: Socket, ttl: Int): Boolean {
+        return try {
             val implField = Socket::class.java.getDeclaredField("impl")
             implField.isAccessible = true
             val impl = implField.get(socket)
             val setOptMethod = impl.javaClass.getMethod("setOption", Int::class.java, Any::class.java)
             setOptMethod.invoke(impl, 0x03 /* IP_TTL */, ttl)
-        } catch (_: Exception) {}
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     /**
-     * TTL для UDP через reflection (PlainDatagramSocketImpl.setOption IP_TTL).
-     * MulticastSocket не используем — он биндится в конструкторе и ломает protect().
+     * TTL для UDP через reflection.
      * @return true если TTL успешно выставлен.
      */
     private fun setUdpTtl(socket: DatagramSocket, ttl: Int): Boolean {
@@ -113,16 +132,28 @@ class DpiBypass(private val strategy: Strategy) {
         }
     }
 
-    private fun sendFakePackets(socket: Socket, out: OutputStream) {
+    /**
+     * FIX: если TTL не выставился — fake НЕ отправляем.
+     * Иначе fake с TTL=64 долетают до реального сервера и ломают handshake.
+     */
+    private fun sendFakePackets(socket: Socket, out: OutputStream, log: (String) -> Unit) {
         val fakeData = getFakeTcpData()
+        var ttlOk = false
         repeat(strategy.dpiDesyncRepeats) {
             try {
-                setTtl(socket, strategy.fakeTtl)
+                if (!ttlOk) {
+                    ttlOk = setTtl(socket, strategy.fakeTtl)
+                    if (!ttlOk) return  // TTL не выставился — прекращаем отправку fake
+                }
                 out.write(fakeData)
                 out.flush()
             } catch (_: Exception) {}
         }
-        setTtl(socket, 64)
+        if (ttlOk) {
+            setTtl(socket, 64)
+        } else {
+            log("[DPI] setTtl failed — fake TCP packets NOT sent (would break handshake)")
+        }
     }
 
     private fun sendSplit(out: OutputStream, data: ByteArray, splitAt: Int) {
@@ -137,10 +168,11 @@ class DpiBypass(private val strategy: Strategy) {
     private fun sendSplitWithSeqovl(socket: Socket, out: OutputStream, data: ByteArray, splitAt: Int) {
         val fakeChunk = getFakeTcpData().copyOf(splitAt.coerceAtLeast(1))
         try {
-            setTtl(socket, strategy.fakeTtl)
-            out.write(fakeChunk)
-            out.flush()
-            setTtl(socket, 64)
+            if (setTtl(socket, strategy.fakeTtl)) {
+                out.write(fakeChunk)
+                out.flush()
+                setTtl(socket, 64)
+            }
         } catch (_: Exception) {}
 
         val pos = splitAt.coerceIn(1, data.size - 1)
@@ -151,16 +183,20 @@ class DpiBypass(private val strategy: Strategy) {
         out.flush()
     }
 
+    /**
+     * FIX: реальные данные (first/second) отправляются с TTL=64 (дефолт).
+     * Раньше second уходил с TTL=8 (fakeTtl) — это ломало TLS-хендшейк,
+     * т.к. пакет не долетал до сервера (Google дальше 8 хопов).
+     */
     private fun sendDisorder(socket: Socket, out: OutputStream, data: ByteArray, splitAt: Int) {
         val pos = splitAt.coerceIn(1, data.size - 1)
         val first = data.copyOfRange(0, pos)
         val second = data.copyOfRange(pos, data.size)
-        try {
-            setTtl(socket, strategy.fakeTtl)
-            out.write(second)
-            out.flush()
-            setTtl(socket, 64)
-        } catch (_: Exception) {}
+
+        // Реальные данные — всегда TTL=64.
+        setTtl(socket, 64)
+        out.write(second)
+        out.flush()
         Thread.sleep(1)
         out.write(first)
         out.flush()
@@ -171,10 +207,11 @@ class DpiBypass(private val strategy: Strategy) {
 
     private fun sendHostFakeSplit(socket: Socket, out: OutputStream, data: ByteArray, splitAt: Int) {
         try {
-            setTtl(socket, strategy.fakeTtl)
-            out.write("GET / HTTP/1.1\r\nHost: www.google.com\r\n\r\n".toByteArray())
-            out.flush()
-            setTtl(socket, 64)
+            if (setTtl(socket, strategy.fakeTtl)) {
+                out.write("GET / HTTP/1.1\r\nHost: www.google.com\r\n\r\n".toByteArray())
+                out.flush()
+                setTtl(socket, 64)
+            }
         } catch (_: Exception) {}
         sendSplit(out, data, splitAt)
     }
