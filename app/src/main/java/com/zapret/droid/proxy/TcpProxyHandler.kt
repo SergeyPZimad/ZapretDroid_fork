@@ -21,6 +21,7 @@ class TcpProxyHandler(
 ) {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val activeConnections = ConcurrentHashMap<ConnectionKey, TcpSession>()
+    private val connectingKeys = ConcurrentHashMap.newKeySet<ConnectionKey>()
     private val tunWriteMutex = Mutex()
     private val secureRandom = SecureRandom()
 
@@ -41,10 +42,10 @@ class TcpProxyHandler(
         @Volatile var serverSeqAcked: Long,
         @Volatile var state: State,
         val realSocket: Socket? = null,
-        val useDpi: Boolean = true          // п.5
+        val useDpi: Boolean = true
     ) {
         val closed = AtomicBoolean(false)
-        val dpiApplied = AtomicBoolean(false) // п.4: применять DpiBypass только на первом чанке
+        val dpiApplied = AtomicBoolean(false)
         var rxJob: Job? = null
         var rtxJob: Job? = null
         var txJob: Job? = null
@@ -85,6 +86,8 @@ class TcpProxyHandler(
 
     fun handlePacket(buf: ByteArray, writeTun: (ByteArray) -> Unit) {
         val ipHL = PacketUtils.parseIpHeaderLen(buf)
+        if (ipHL < 20 || buf.size < ipHL + 20) return
+
         val dstPort = PacketUtils.parseTcpDstPort(buf, ipHL)
 
         val srcIp = PacketUtils.parseIpSrc(buf)
@@ -247,8 +250,6 @@ class TcpProxyHandler(
         session.writeQueueBytes += data.size
     }
 
-    // -------- п.4: DpiBypass на первом чанке --------
-
     private suspend fun writeQueueLoop(session: TcpSession) {
         val sock = session.realSocket ?: return
         val out = try { sock.getOutputStream() } catch (_: Exception) { return }
@@ -270,7 +271,6 @@ class TcpProxyHandler(
                 }
                 try {
                     if (session.useDpi && session.dpiApplied.compareAndSet(false, true)) {
-                        // п.4: первый чанк — через DpiBypass
                         bypass.applyOnConnect(sock, chunk, out)
                     } else {
                         out.write(chunk)
@@ -285,8 +285,6 @@ class TcpProxyHandler(
         } catch (_: Exception) {}
     }
 
-    // -------- п.5: useDpi в handleSyn --------
-
     private fun handleSyn(
         key: ConnectionKey,
         clientSeq: Long,
@@ -297,6 +295,11 @@ class TcpProxyHandler(
         writeTun: (ByteArray) -> Unit,
         useDpi: Boolean
     ) {
+        // Если уже есть сессия — игнорируем повторный SYN
+        if (activeConnections.containsKey(key)) return
+        // Дедупликация параллельных connect
+        if (!connectingKeys.add(key)) return
+
         scope.launch {
             try {
                 val realSocket = Socket()
@@ -351,6 +354,8 @@ class TcpProxyHandler(
                     flags = PacketUtils.FLAG_RST or PacketUtils.FLAG_ACK
                 )
                 writeTunSafe(writeTun, rst)
+            } finally {
+                connectingKeys.remove(key)
             }
         }
     }
@@ -374,8 +379,10 @@ class TcpProxyHandler(
                 val data = bufArray.copyOf(n)
 
                 val seqToSend: Long
+                val ackToUse: Long
                 synchronized(session.lock) {
                     seqToSend = session.serverSeq
+                    ackToUse = session.clientSeq
                     session.unackedServer[seqToSend] = data
                     session.unackedServerBytes += data.size
                     session.serverSeq = seqAdd(session.serverSeq, data.size)
@@ -385,7 +392,7 @@ class TcpProxyHandler(
                     srcIp = dstIp, dstIp = srcIp,
                     srcPort = dstPort, dstPort = srcPort,
                     seq = seqToSend,
-                    ack = session.clientSeq,
+                    ack = ackToUse,
                     flags = PacketUtils.FLAG_PSH or PacketUtils.FLAG_ACK,
                     payload = data
                 )
@@ -522,6 +529,7 @@ class TcpProxyHandler(
         onLog("VPN revoked — closing all TCP sessions")
         activeConnections.values.forEach { closeSession(it) }
         activeConnections.clear()
+        connectingKeys.clear()
     }
 
     fun shutdown() {
@@ -535,5 +543,6 @@ class TcpProxyHandler(
             it.rtxJob?.cancel()
         }
         activeConnections.clear()
+        connectingKeys.clear()
     }
 }
