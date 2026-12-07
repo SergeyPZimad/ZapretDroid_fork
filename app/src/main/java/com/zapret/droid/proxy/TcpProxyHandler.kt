@@ -81,7 +81,7 @@ class TcpProxyHandler(
         val now = System.currentTimeMillis()
         val prev = lastProtectFailLog.get()
         if (now - prev >= PROTECT_FAIL_LOG_INTERVAL_MS && lastProtectFailLog.compareAndSet(prev, now)) {
-            onLog("protect() failed for $dstIp:$dstPort (rate-limited)")
+            onLog("[TCP] protect() failed for $dstIp:$dstPort (rate-limited)")
         }
     }
 
@@ -283,7 +283,7 @@ class TcpProxyHandler(
                     // без спама, только один раз.
                     val msg = e.message ?: e.javaClass.simpleName
                     if (!session.closed.get()) {
-                        onLog("TCP write closed ${session.key.dstIp}:${session.key.dstPort} - $msg")
+                        onLog("[TCP] write closed ${session.key.dstIp}:${session.key.dstPort} - $msg")
                     }
                     closeSession(session)
                     return
@@ -303,13 +303,17 @@ class TcpProxyHandler(
         useDpi: Boolean
     ) {
         if (activeConnections.containsKey(key)) return
-        if (!connectingKeys.add(key)) return
+        if (!connectingKeys.add(key)) {
+            onLog("[TCP] [ SYN retransmit, connect in progress] ${key.srcIp}:${key.srcPort} -> ${key.dstIp}:${key.dstPort} (drop)")
+            return
+        }
 
         scope.launch {
             try {
                 val realSocket = Socket()
                 if (ourAppInVpn && !ProtectUtils.protectTcp(vpnService, realSocket)) {
-                    logProtectFail(key.dstIp, key.dstPort)
+                    //logProtectFail(key.dstIp, key.dstPort)
+                    onLog("[TCP] protect fail ${key.srcIp}:${key.srcPort} -> ${key.dstIp}:${key.dstPort} (writeTunSafe)(sending RST)")
                     try { realSocket.close() } catch (_: Exception) {}
                     val rst = PacketUtils.buildIpTcpPacket(
                         srcIp = dstIp, dstIp = srcIp,
@@ -351,7 +355,7 @@ class TcpProxyHandler(
                 session.rxJob = launch { forwardServerToClient(session, srcIp, dstIp, srcPort, dstPort, writeTun) }
                 session.rtxJob = launch { retransmitLoop(session, srcIp, dstIp, srcPort, dstPort, writeTun) }
             } catch (e: Exception) {
-                onLog("Connect failed to ${key.dstIp}:${key.dstPort} - ${e.message}")
+                onLog("[TCP] connect fail ${key.srcIp}:${key.srcPort} -> ${key.dstIp}:${key.dstPort} (writeTunSafe)(sending RST)")
                 val rst = PacketUtils.buildIpTcpPacket(
                     srcIp = dstIp, dstIp = srcIp,
                     srcPort = dstPort, dstPort = srcPort,
@@ -486,6 +490,7 @@ class TcpProxyHandler(
             if (flags and PacketUtils.FLAG_SYN != 0 && flags and PacketUtils.FLAG_ACK == 0) {
                 handleSyn(key, seq, srcIp, dstIp, srcPort, dstPort, writeTun, useDpi = false)
             } else {
+                onLog("[TCP] [no-session ${flagsStr(flags)}] ${key.srcIp}:${key.srcPort} -> ${key.dstIp}:${key.dstPort} (writeTunSafe)(sending RST)")
                 scope.launch {
                     try {
                         val rst = PacketUtils.buildIpTcpPacket(
@@ -547,5 +552,16 @@ class TcpProxyHandler(
         }
         activeConnections.clear()
         connectingKeys.clear()
+    }
+
+    private fun flagsStr(flags: Int): String {
+        val sb = StringBuilder()
+        if (flags and PacketUtils.FLAG_SYN != 0) sb.append("SYN,")
+        if (flags and PacketUtils.FLAG_ACK != 0) sb.append("ACK,")
+        if (flags and PacketUtils.FLAG_FIN != 0) sb.append("FIN,")
+        if (flags and PacketUtils.FLAG_RST != 0) sb.append("RST,")
+        if (flags and PacketUtils.FLAG_PSH != 0) sb.append("PSH,")
+        if (sb.isEmpty()) return "0x${Integer.toHexString(flags)}"
+        return sb.dropLast(1).toString()
     }
 }
