@@ -17,6 +17,10 @@ import kotlin.math.min
 class TcpProxyHandler(
     private val vpnService: VpnService,
     private val strategy: Strategy,
+    // FIX protect(): true только если НАШ процесс реально в VPN (т.е. мы добавили себя в allowed).
+    // В текущей архитектуре (addAllowedApplication(selected) или addDisallowedApplication(packageName))
+    // наш процесс вне VPN → false → protect() не вызываем.
+    private val ourAppInVpn: Boolean,
     private val onLog: (String) -> Unit
 ) {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -295,26 +299,16 @@ class TcpProxyHandler(
         writeTun: (ByteArray) -> Unit,
         useDpi: Boolean
     ) {
-        // Если уже есть сессия — игнорируем повторный SYN
         if (activeConnections.containsKey(key)) return
-        // Дедупликация параллельных connect
         if (!connectingKeys.add(key)) return
 
         scope.launch {
             try {
                 val realSocket = Socket()
-                val cm = getSystemService(android.content.Context.CONNECTIVITY_SERVICE)
-                    as android.net.ConnectivityManager
-                val active = cm.activeNetwork
-                val caps = active?.let { cm.getNetworkCapabilities(it) }
-                onLog("DIAG: selectedApps=${selectedApps.size} ourAppInVpn=${/*флаг*/} " +
-                      "activeNet=$active vpn=${caps?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)} " +
-                      "wifi=${caps?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)} " +
-                      "cell=${caps?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)}")
-                val ok = ProtectUtils.protectTcp(vpnService, realSocket)
-                onLog("DIAG: protect()=$ok for ${key.dstIp}:${key.dstPort}")
-                // FIX protect(): ретраи с backoff + unbound сокет до protect()
-                if (!ok) {
+                // FIX protect(): вызываем protect() только если НАШ процесс реально в VPN.
+                // При addAllowedApplication(selected) наш процесс НЕ в VPN → protect() вернул бы false,
+                // но это не ошибка: сокет и так идёт в underlying-сеть.
+                if (ourAppInVpn && !ProtectUtils.protectTcp(vpnService, realSocket)) {
                     logProtectFail(key.dstIp, key.dstPort)
                     try { realSocket.close() } catch (_: Exception) {}
                     val rst = PacketUtils.buildIpTcpPacket(
