@@ -33,6 +33,7 @@ class TcpProxyHandler(
     private val MAX_PENDING_CLIENT_BYTES = 256 * 1024
     private val MAX_PENDING_CLIENT_PACKETS = 128
     private val MAX_WRITE_QUEUE_BYTES = 256 * 1024
+    private val MAX_PENDING_CH_BYTES = 64 * 1024
     private val RTO_MS = 200L
     private val MAX_RTO_MS = 2_000L
     private val WINDOW_WAIT_MS = 5_000L
@@ -48,6 +49,7 @@ class TcpProxyHandler(
         val useDpi: Boolean = true
     ) {
         val closed = AtomicBoolean(false)
+        // DPI-обход ещё НЕ применён (пока не накоплен полный ClientHello).
         val dpiApplied = AtomicBoolean(false)
         var rxJob: Job? = null
         var rtxJob: Job? = null
@@ -61,6 +63,10 @@ class TcpProxyHandler(
 
         val writeQueue = ArrayDeque<ByteArray>()
         var writeQueueBytes = 0
+
+        // Накопитель первого TLS ClientHello (может прийти несколькими сегментами).
+        var pendingClientHello: ByteArray? = null
+        var pendingClientHelloBytes = 0
 
         @Volatile var lastActivity: Long = System.currentTimeMillis()
 
@@ -137,7 +143,7 @@ class TcpProxyHandler(
                             val ackPkt = PacketUtils.buildIpTcpPacket(
                                 srcIp = dstIp, dstIp = srcIp,
                                 srcPort = dstPort, dstPort = srcPort,
-                                seq = session.serverSeq,
+                                seq = session.serverSeqAcked,
                                 ack = clientNext,
                                 flags = PacketUtils.FLAG_FIN or PacketUtils.FLAG_ACK
                             )
@@ -174,7 +180,6 @@ class TcpProxyHandler(
             if (seqLessEq(ack, session.serverSeqAcked)) return
 
             if (seqLess(session.serverSeq, ack)) {
-                // ACK «впереди» — чистим накопленное, но seq не двигаем.
                 session.unackedServer.clear()
                 session.unackedServerBytes = 0
                 session.serverSeqAcked = ack
@@ -264,10 +269,13 @@ class TcpProxyHandler(
 
         scope.launch {
             try {
+                // FIX: seq = serverSeqAcked (то, что клиент уже подтвердил) —
+                // именно это он ожидает. Раньше был serverSeq (сдвинутый вперёд),
+                // из-за чего клиент дропал ACK → ретрансмит ClientHello → обрыв.
                 val ackPkt = PacketUtils.buildIpTcpPacket(
                     srcIp = dstIp, dstIp = srcIp,
                     srcPort = dstPort, dstPort = srcPort,
-                    seq = session.serverSeq,
+                    seq = session.serverSeqAcked,
                     ack = ackNow,
                     flags = PacketUtils.FLAG_ACK
                 )
@@ -284,6 +292,17 @@ class TcpProxyHandler(
         }
         session.writeQueue.addLast(data)
         session.writeQueueBytes += data.size
+    }
+
+    /**
+     * Проверка, что буфер — ПОЛНЫЙ TLS ClientHello (record length полностью присутствует).
+     */
+    private fun isFullTlsClientHello(data: ByteArray): Boolean {
+        if (data.size < 9) return false
+        if (data[0] != 0x16.toByte()) return false
+        val recordLen = ((data[3].toInt() and 0xFF) shl 8) or (data[4].toInt() and 0xFF)
+        if (recordLen <= 0 || recordLen > 16384) return false
+        return data.size >= 5 + recordLen
     }
 
     private suspend fun writeQueueLoop(session: TcpSession) {
@@ -320,10 +339,68 @@ class TcpProxyHandler(
                     continue
                 }
                 try {
-                    if (session.useDpi && session.dpiApplied.compareAndSet(false, true)) {
-                        bypass.applyOnConnect(sock, chunk, out) { onLog(it) }
-                    } else {
+                    if (!session.useDpi) {
                         out.write(chunk)
+                        out.flush()
+                        continue
+                    }
+                    if (session.dpiApplied.get()) {
+                        // Обход уже применён — пишем как есть.
+                        out.write(chunk)
+                        out.flush()
+                        continue
+                    }
+
+                    // Пытаемся накопить ПОЛНЫЙ TLS ClientHello.
+                    // Если чанк — не TLS (например, HTTP/2 preface, 0x16 в начале нет) —
+                    // обход не применяем никогда, пишем как есть.
+                    val isTlsStart = chunk.isNotEmpty() && chunk[0] == 0x16.toByte()
+                    val accumulated: ByteArray?
+                    synchronized(session.lock) {
+                        if (session.pendingClientHello == null && isTlsStart) {
+                            session.pendingClientHello = chunk
+                            session.pendingClientHelloBytes = chunk.size
+                        } else if (session.pendingClientHello != null) {
+                            val prev = session.pendingClientHello!!
+                            if (session.pendingClientHelloBytes + chunk.size > MAX_PENDING_CH_BYTES) {
+                                // Слишком много — сбрасываем как есть.
+                                session.pendingClientHello = null
+                                session.pendingClientHelloBytes = 0
+                            } else {
+                                val merged = ByteArray(prev.size + chunk.size)
+                                prev.copyInto(merged, 0)
+                                chunk.copyInto(merged, prev.size)
+                                session.pendingClientHello = merged
+                                session.pendingClientHelloBytes = merged.size
+                            }
+                        }
+                        accumulated = session.pendingClientHello
+                    }
+
+                    if (accumulated == null) {
+                        // Не TLS или слишком большой — пишем как есть.
+                        out.write(chunk)
+                        out.flush()
+                        continue
+                    }
+
+                    if (!isFullTlsClientHello(accumulated)) {
+                        // Ещё не полный — ждём следующий чанк.
+                        // ВАЖНО: не подтверждаем DPI, не пишем в сокет — данные
+                        // остаются в pendingClientHello до полного ClientHello.
+                        continue
+                    }
+
+                    // Полный ClientHello — применяем обход один раз.
+                    val fullHello = accumulated
+                    if (session.dpiApplied.compareAndSet(false, true)) {
+                        synchronized(session.lock) {
+                            session.pendingClientHello = null
+                            session.pendingClientHelloBytes = 0
+                        }
+                        bypass.applyOnConnect(sock, fullHello, out) { onLog(it) }
+                    } else {
+                        out.write(fullHello)
                         out.flush()
                     }
                 } catch (e: Exception) {
@@ -334,6 +411,21 @@ class TcpProxyHandler(
                     closeSession(session)
                     return
                 }
+            }
+
+            // Если сессия закрывается, а в pendingClientHello что-то осталось —
+            // отправим как есть, чтобы клиент не завис.
+            val leftover: ByteArray?
+            synchronized(session.lock) {
+                leftover = session.pendingClientHello
+                session.pendingClientHello = null
+                session.pendingClientHelloBytes = 0
+            }
+            if (leftover != null && leftover.isNotEmpty() && !session.closed.get()) {
+                try {
+                    out.write(leftover)
+                    out.flush()
+                } catch (_: Exception) {}
             }
         } catch (_: Exception) {}
     }
@@ -459,7 +551,7 @@ class TcpProxyHandler(
                 val rst = PacketUtils.buildIpTcpPacket(
                     srcIp = dstIp, dstIp = srcIp,
                     srcPort = dstPort, dstPort = srcPort,
-                    seq = session.serverSeq,
+                    seq = session.serverSeqAcked,
                     ack = session.clientSeq,
                     flags = PacketUtils.FLAG_RST or PacketUtils.FLAG_ACK
                 )
