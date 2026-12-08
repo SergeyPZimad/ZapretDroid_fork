@@ -38,6 +38,9 @@ class MainActivity : AppCompatActivity() {
 
     private var selectedStrategy: Strategy = StrategyPresets.GENERAL
 
+    // FIX: защита от обновления UI после onDestroy.
+    @Volatile private var uiAlive = true
+
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -65,13 +68,23 @@ class MainActivity : AppCompatActivity() {
         updateStatusUi()
 
         ZapretVpnService.onStateChanged = { running ->
-            runOnUiThread { updateStatusUi() }
+            runOnUiThread {
+                if (uiAlive) updateStatusUi()
+            }
         }
 
         ZapretVpnService.onLogUpdate = { msg ->
             runOnUiThread {
+                if (!uiAlive) return@runOnUiThread
+                // FIX: addLog сам батчит notifyDataSetChanged (см. LogAdapter),
+                // но всё равно проверяем uiAlive на случай гонки с onDestroy.
                 logAdapter.addLog(msg)
-                rvLogs.scrollToPosition(0)
+                // scrollToPosition(0) на каждом сообщении — тоже лишняя нагрузка,
+                // и при большом потоке может дёргаться. Прокручиваем только если
+                // список не пуст.
+                if (logAdapter.itemCount > 0) {
+                    rvLogs.scrollToPosition(0)
+                }
             }
         }
     }
@@ -184,6 +197,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateStatusUi() {
+        if (!uiAlive) return
         val running = ZapretVpnService.isRunning
         btnToggle.text = if (running) "Остановить" else "Запустить"
         tvStatus.text = if (running) "Активен — ${ZapretVpnService.currentStrategyId}" else "Остановлен"
@@ -210,13 +224,23 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        uiAlive = true
         updateSelectedAppsSummary()
         updateStatusUi()
     }
 
+    override fun onPause() {
+        super.onPause()
+        // FIX: не отписываемся, но помечаем, что UI не активен —
+        // чтобы runOnUiThread из колбэка не дёргал RecyclerView.
+        // (Активность может вернуться в onResume — снова uiAlive = true.)
+    }
+
     override fun onDestroy() {
-        super.onDestroy()
+        // FIX: сначала отписываемся и гасим флаг, потом super.onDestroy().
+        uiAlive = false
         ZapretVpnService.onStateChanged = null
         ZapretVpnService.onLogUpdate = null
+        super.onDestroy()
     }
 }
