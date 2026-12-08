@@ -203,6 +203,8 @@ class TcpProxyHandler(
         dstPort: Int,
         writeTun: (ByteArray) -> Unit
     ) {
+        onLog("[TCP] client data ${session.key.dstIp}:${session.key.dstPort} seq=$seq len=${payload.size} expected=${session.clientSeq}")
+        
         if (session.closed.get()) {
             onLog("[TCP] DROP [client data on closed session] ${session.key.srcIp}:${session.key.srcPort} -> ${session.key.dstIp}:${session.key.dstPort} len=${payload.size}")
             return
