@@ -78,8 +78,6 @@ class UdpProxyHandler(
             17
         )
 
-        // FIX: getOrPut + createSession могла закешировать dead-сессию.
-        // createSession теперь возвращает null при неудаче — не кешируем.
         val session = getOrCreateSession(sessions, key, srcIp, dstIp, srcPort, dstPort, writeTun, useDpi = true)
             ?: run {
                 onLog("UDP session create failed ${key.dstIp}:${key.dstPort} — packet dropped")
@@ -114,11 +112,6 @@ class UdpProxyHandler(
         }
     }
 
-    /**
-     * FIX: атомарное создание сессии без кеширования dead-сессии.
-     * Если createSession вернул null — не кладём в map, повторная попытка
-     * на следующем пакете.
-     */
     private fun getOrCreateSession(
         map: ConcurrentHashMap<ConnectionKey, UdpSession>,
         key: ConnectionKey,
@@ -129,16 +122,13 @@ class UdpProxyHandler(
         writeTun: (ByteArray) -> Unit,
         useDpi: Boolean
     ): UdpSession? {
-        // Быстрый путь: уже есть живая сессия.
         map[key]?.let { existing ->
             if (!existing.isClosed) return existing
             map.remove(key, existing)
         }
-        // Медленный путь: создаём.
         val created = createSession(key, srcIp, dstIp, srcPort, dstPort, writeTun, useDpi) ?: return null
         val prev = map.putIfAbsent(key, created)
         if (prev != null && !prev.isClosed) {
-            // Гонка: кто-то успел раньше — закрываем свою.
             created.close()
             return prev
         }
@@ -196,9 +186,6 @@ class UdpProxyHandler(
         }
     }
 
-    /**
-     * FIX: возвращает null при неудаче (не dead-сессию).
-     */
     private fun createSession(
         key: ConnectionKey,
         srcIp: ByteArray,
