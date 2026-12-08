@@ -7,6 +7,23 @@ import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.net.Socket
 
+/**
+ * DPI-обход в socket-режиме.
+ *
+ * ВАЖНО про fake:
+ *  - Fake-пакеты в ТОТ ЖЕ OutputStream, что и реальный ClientHello, СДВИГАЮТ TCP seq
+ *    реального потока (TCP присваивает seq всем байтам, включая fake). Даже если
+ *    fake не долетают до сервера (TTL=3), сервер получает реальный ClientHello
+ *    с seq = исходный + N*fakeSize → дыра в seq → out-of-order → TLS ломается
+ *    (ERR_CONNECTION_CLOSED / ERR_SSL_VERSION_OR_CIPHER_MISMATCH).
+ *  - Корректный fake возможен ТОЛЬКО через TUN (сырой IPv4/TCP с поддельным seq),
+ *    не через socket.getOutputStream(). В этой архитектуре такого нет.
+ *  - Поэтому fake в socket-режиме ОТКЛЮЧЁН. Все стратегии сводятся к SPLIT
+ *    (разные позиции разреза ClientHello). Это безопасно и не ломает TLS.
+ *
+ * BADSEQ / ipIdZero — no-op в socket-режиме (нужен контроль над seq/IP ID,
+ * которого java.net.Socket не даёт).
+ */
 class DpiBypass(private val strategy: Strategy) {
 
     fun applyOnConnect(socket: Socket, clientData: ByteArray, out: OutputStream, log: (String) -> Unit = {}) {
@@ -18,52 +35,21 @@ class DpiBypass(private val strategy: Strategy) {
         if (strategy.ipIdZero) {
             log("[DPI] ipIdZero not supported in socket mode — ignored")
         }
-
-        val methods = strategy.dpiDesync
-
-        when {
-            methods.contains(DesyncMethod.SYNDATA) ->
-                sendSplit(out, clientData, 1)
-
-            methods.contains(DesyncMethod.MULTIDISORDER) ->
-                sendSplit(out, clientData, getSplitPosition(clientData, strategy.splitPos))
-
-            methods.contains(DesyncMethod.HOSTFAKESPLIT) ->
-                sendHostFakeSplit(socket, out, clientData, getSplitPosition(clientData, strategy.splitPos))
-
-            methods.contains(DesyncMethod.FAKE) && methods.contains(DesyncMethod.MULTISPLIT) -> {
-                sendFakePackets(socket, out, log)
-                sendSplitWithSeqovl(socket, out, clientData, getSplitPosition(clientData, strategy.splitPos))
-            }
-
-            methods.contains(DesyncMethod.FAKE) && methods.contains(DesyncMethod.FAKEDSPLIT) -> {
-                sendFakePackets(socket, out, log)
-                sendSplit(out, clientData, getSplitPosition(clientData, strategy.splitPos))
-            }
-
-            methods.contains(DesyncMethod.MULTISPLIT) ->
-                sendSplitWithSeqovl(socket, out, clientData, getSplitPosition(clientData, strategy.splitPos))
-
-            methods.contains(DesyncMethod.FAKE) -> {
-                sendFakePackets(socket, out, log)
-                out.write(clientData)
-                out.flush()
-            }
-
-            else -> {
-                out.write(clientData)
-                out.flush()
-            }
+        if (strategy.dpiDesync.contains(DesyncMethod.FAKE)) {
+            log("[DPI] FAKE disabled in socket mode (would shift TCP seq) — using SPLIT only")
         }
+
+        val pos = getSplitPosition(clientData, strategy.splitPos)
+        sendSplit(out, clientData, pos, log)
     }
 
     fun applyOnUdpSend(socket: DatagramSocket, realDst: InetSocketAddress, payload: ByteArray): Boolean {
+        // UDP fake безопасен: datagram-сокет не имеет «seq потока», каждый send —
+        // отдельный пакет. TTL=3 → fake не долетают до сервера, но до DPI — да.
         var fakeSent = true
-
         if (strategy.dpiDesync.contains(DesyncMethod.FAKE)) {
             val fakeData = getFakeUdpData()
             val ttlApplied = setUdpTtl(socket, strategy.fakeTtl)
-
             if (ttlApplied) {
                 repeat(strategy.dpiDesyncRepeats) {
                     try {
@@ -75,22 +61,8 @@ class DpiBypass(private val strategy: Strategy) {
                 fakeSent = false
             }
         }
-
         socket.send(DatagramPacket(payload, payload.size, realDst))
         return fakeSent
-    }
-
-    private fun setTtl(socket: Socket, ttl: Int): Boolean {
-        return try {
-            val implField = Socket::class.java.getDeclaredField("impl")
-            implField.isAccessible = true
-            val impl = implField.get(socket)
-            val setOptMethod = impl.javaClass.getMethod("setOption", Int::class.java, Any::class.java)
-            setOptMethod.invoke(impl, 0x03 /* IP_TTL */, ttl)
-            true
-        } catch (_: Exception) {
-            false
-        }
     }
 
     private fun setUdpTtl(socket: DatagramSocket, ttl: Int): Boolean {
@@ -108,67 +80,27 @@ class DpiBypass(private val strategy: Strategy) {
         }
     }
 
-    private fun sendFakePackets(socket: Socket, out: OutputStream, log: (String) -> Unit) {
-        if (strategy.fakeTtl > 3) {
-            log("[DPI] fakeTtl=${strategy.fakeTtl} too high for same-socket fake — fake skipped")
+    /**
+     * Чистый split: оба куска — реальные данные, TTL=64. Порядок правильный.
+     * Без fake — TCP seq не сдвигается, сервер собирает валидный ClientHello.
+     */
+    private fun sendSplit(out: OutputStream, data: ByteArray, splitAt: Int, log: (String) -> Unit) {
+        if (data.size < 2) {
+            try { out.write(data); out.flush() } catch (_: Exception) {}
+            log("[DPI] split skipped (size=${data.size}) — sent as-is")
             return
         }
-        if (!setTtl(socket, strategy.fakeTtl)) {
-            log("[DPI] setTtl failed — fake TCP packets NOT sent")
-            return
-        }
-        val fakeData = getFakeTcpData()
+        val pos = splitAt.coerceIn(1, data.size - 1)
         try {
-            repeat(strategy.dpiDesyncRepeats) {
-                out.write(fakeData)
-                out.flush()
-            }
-        } catch (_: Exception) {}
-        setTtl(socket, 64)
-    }
-
-    private fun sendSplit(out: OutputStream, data: ByteArray, splitAt: Int) {
-        if (data.size < 2) {
-            out.write(data); out.flush(); return
+            out.write(data, 0, pos)
+            out.flush()
+            Thread.sleep(1)
+            out.write(data, pos, data.size - pos)
+            out.flush()
+            log("[DPI] split at pos=$pos (sizes: $pos + ${data.size - pos})")
+        } catch (e: Exception) {
+            log("[DPI] split failed: ${e.message ?: e.javaClass.simpleName}")
         }
-        val pos = splitAt.coerceIn(1, data.size - 1)
-        out.write(data, 0, pos)
-        out.flush()
-        Thread.sleep(1)
-        out.write(data, pos, data.size - pos)
-        out.flush()
-    }
-
-    private fun sendSplitWithSeqovl(socket: Socket, out: OutputStream, data: ByteArray, splitAt: Int) {
-        if (strategy.fakeTtl <= 3 && setTtl(socket, strategy.fakeTtl)) {
-            try {
-                val fakeChunk = getFakeTcpData().copyOf(splitAt.coerceAtLeast(1))
-                out.write(fakeChunk)
-                out.flush()
-            } catch (_: Exception) {}
-            setTtl(socket, 64)
-        }
-
-        if (data.size < 2) {
-            out.write(data); out.flush(); return
-        }
-        val pos = splitAt.coerceIn(1, data.size - 1)
-        out.write(data, 0, pos)
-        out.flush()
-        Thread.sleep(1)
-        out.write(data, pos, data.size - pos)
-        out.flush()
-    }
-
-    private fun sendHostFakeSplit(socket: Socket, out: OutputStream, data: ByteArray, splitAt: Int) {
-        if (strategy.fakeTtl <= 3 && setTtl(socket, strategy.fakeTtl)) {
-            try {
-                out.write("GET / HTTP/1.1\r\nHost: www.google.com\r\n\r\n".toByteArray())
-                out.flush()
-            } catch (_: Exception) {}
-            setTtl(socket, 64)
-        }
-        sendSplit(out, data, splitAt)
     }
 
     private fun getSplitPosition(data: ByteArray, pos: SplitPos): Int = when (pos) {
@@ -181,20 +113,6 @@ class DpiBypass(private val strategy: Strategy) {
         SplitPos.SNIEXT_PLUS_1 -> {
             val off = FakePackets.findSniOffset(data)
             if (off > 0) off + 1 else data.size / 2
-        }
-    }
-
-    private fun getFakeTcpData(): ByteArray = when (strategy.fakeTlsMod) {
-        FakeTlsMod.RND -> FakePackets.buildTlsClientHello(strategy.fakeTlsSni, randomize = true)
-        FakeTlsMod.DUPSID -> FakePackets.buildTlsClientHello(strategy.fakeTlsSni, dupSid = true)
-        FakeTlsMod.NONE -> when (strategy.fakeData) {
-            FakeData.QUIC_GOOGLE -> FakePackets.QUIC_INITIAL_GOOGLE
-            FakeData.QUIC_DBANK -> FakePackets.QUIC_INITIAL_DBANK
-            FakeData.TLS_GOOGLE -> FakePackets.TLS_CLIENT_HELLO_GOOGLE
-            FakeData.TLS_MAX -> FakePackets.TLS_CLIENT_HELLO_MAX
-            FakeData.TLS_4PDA -> FakePackets.TLS_CLIENT_HELLO_4PDA
-            FakeData.STUN -> FakePackets.STUN_BINDING
-            FakeData.UNKNOWN_UDP -> FakePackets.UNKNOWN_UDP
         }
     }
 
