@@ -229,8 +229,16 @@ object StrategyPresets {
         services = listOf(Service.YOUTUBE, Service.GOOGLE)
     )
 
+    val NOOP = Strategy(
+        id = "noop",
+        name = "NOOP (без DPI)",
+        description = "Просто TCP-прокси без обхода. Для диагностики",
+        dpiDesync = emptyList(),
+        services = listOf(Service.YOUTUBE, Service.GOOGLE, Service.DISCORD)
+    )
+
     val ALL: List<Strategy> = listOf(
-        GOOGLE_IP_ZERO_ALT_2,
+        GOOGLE_IP_ZERO_ALT_2, NOOP,
         GENERAL,
         ALT1, ALT2, ALT3, ALT4, ALT5,
         ALT6, ALT7, ALT8, ALT9, ALT10,
