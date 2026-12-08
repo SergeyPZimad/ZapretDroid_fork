@@ -203,7 +203,10 @@ class TcpProxyHandler(
         dstPort: Int,
         writeTun: (ByteArray) -> Unit
     ) {
-        onLog("[TCP] client data ${session.key.dstIp}:${session.key.dstPort} seq=$seq len=${payload.size} expected=${session.clientSeq}")
+        onLog("[TCP] client data ${session.key.dstIp}:${session.key.dstPort} " +
+          "seq=$seq len=${payload.size} expected=${session.clientSeq} " +
+          "closed=${session.closed.get()} state=${session.state} " +
+          "dpiApplied=${session.dpiApplied.get()} queueBytes=${session.writeQueueBytes}")
         
         if (session.closed.get()) {
             onLog("[TCP] DROP [client data on closed session] ${session.key.srcIp}:${session.key.srcPort} -> ${session.key.dstIp}:${session.key.dstPort} len=${payload.size}")
@@ -348,6 +351,7 @@ class TcpProxyHandler(
         dstPort: Int,
         writeTun: (ByteArray) -> Unit
     ) {
+        onLog("[TCP] writeQueueLoop started ...")
         var waited = 0L
         while (session.realSocket == null &&
             !session.closed.get() &&
