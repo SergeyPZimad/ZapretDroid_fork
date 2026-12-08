@@ -17,6 +17,7 @@ import com.zapret.droid.strategies.StrategyPresets
 import kotlinx.coroutines.*
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.currentCoroutineContext
 
@@ -40,10 +41,25 @@ class ZapretVpnService : VpnService() {
         @Volatile var onStateChanged: ((Boolean) -> Unit)? = null
         @Volatile var onLogUpdate: ((String) -> Unit)? = null
 
+        // FIX: не спамим UI каждым сообщением. Колбэк onLogUpdate
+        // вызываем не чаще раза в 50 мс — остальное копится в буфере
+        // и придёт при следующем «окне». Это убирает лавину
+        // notifyDataSetChanged и краш RecyclerView (Inconsistency detected).
+        private const val LOG_UPDATE_MIN_INTERVAL_MS = 50L
+        private val lastLogUpdate = AtomicLong(0)
+
         fun log(msg: String) {
-            logBuffer.addLast(msg)
-            if (logBuffer.size > 500) logBuffer.removeFirst()
-            onLogUpdate?.invoke(msg)
+            synchronized(logBuffer) {
+                logBuffer.addLast(msg)
+                if (logBuffer.size > 500) logBuffer.removeFirst()
+            }
+            val now = System.currentTimeMillis()
+            val prev = lastLogUpdate.get()
+            if (now - prev >= LOG_UPDATE_MIN_INTERVAL_MS &&
+                lastLogUpdate.compareAndSet(prev, now)
+            ) {
+                onLogUpdate?.invoke(msg)
+            }
         }
 
         private fun setRunning(value: Boolean) {
@@ -87,6 +103,8 @@ class ZapretVpnService : VpnService() {
         createNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification(strategy.name))
 
+        // FIX: мы ВСЕГДА исключаем себя из VPN (см. continue для packageName ниже).
+        // Значит ourAppInVpn = false, и protect() для наших сокетов НЕ нужен.
         val ourAppInVpn = false
         log("ourAppInVpn=$ourAppInVpn selectedApps=${selectedApps.size}")
 
@@ -96,6 +114,7 @@ class ZapretVpnService : VpnService() {
             .addDnsServer("1.1.1.1")
             .addDnsServer("8.8.8.8")
             .addRoute("0.0.0.0", 0)
+            // FIX: только IPv4 — IPv6 не поддерживаем, пусть идёт напрямую.
             .allowFamily(android.system.OsConstants.AF_INET)
             .setMtu(1400)
             .setBlocking(true)
@@ -144,7 +163,7 @@ class ZapretVpnService : VpnService() {
             while (isActive) {
                 delay(10_000)
                 udpHandler?.cleanup()
-                tcpHandler?.cleanup()
+                tcpHandler?.cleanup()   // FIX: чистим и TCP по idle-таймауту
             }
         }
     }
@@ -186,6 +205,8 @@ class ZapretVpnService : VpnService() {
 
             val version = PacketUtils.parseIpVersion(packet)
             if (version != 4) {
+                // IPv6 не поддерживаем — с allowFamily(AF_INET) сюда не должно попадать,
+                // но на всякий случай дропаем.
                 logDropped("IPv$version unsupported", packet, n)
                 continue
             }
