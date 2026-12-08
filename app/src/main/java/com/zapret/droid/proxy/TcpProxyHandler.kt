@@ -1,6 +1,7 @@
 package com.zapret.droid.proxy
 
 import android.net.VpnService
+import com.zapret.droid.strategies.DesyncMethod
 import com.zapret.droid.strategies.Strategy
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
@@ -63,7 +64,6 @@ class TcpProxyHandler(
         val writeQueue = ArrayDeque<ByteArray>()
         var writeQueueBytes = 0
 
-        // Накопитель первого TLS ClientHello (может прийти несколькими сегментами).
         var pendingClientHello: ByteArray? = null
         var pendingClientHelloBytes = 0
 
@@ -293,7 +293,59 @@ class TcpProxyHandler(
         return data.size >= 5 + recordLen
     }
 
-    private suspend fun writeQueueLoop(session: TcpSession) {
+    /** Извлечь SNI (hostname) из TLS ClientHello. Возвращает null, если не найдено. */
+    private fun extractSni(hello: ByteArray): String? {
+        val off = FakePackets.findSniOffset(hello)
+        if (off < 0 || off + 5 > hello.size) return null
+        val nameLen = ((hello[off + 3].toInt() and 0xFF) shl 8) or (hello[off + 4].toInt() and 0xFF)
+        val nameStart = off + 5
+        if (nameStart + nameLen > hello.size || nameLen <= 0) return null
+        return try {
+            String(hello, nameStart, nameLen, Charsets.US_ASCII)
+        } catch (_: Exception) { null }
+    }
+
+    /**
+     * Отправить fake-пакет через TUN с тем же seq, что у реального ClientHello.
+     * TTL=3 → умрёт до сервера, но дойдёт до DPI. TCP seq реального потока НЕ сдвигается,
+     * потому что fake идёт через TUN, а не через socket.getOutputStream().
+     */
+    private suspend fun sendFakeTun(
+        writeTun: (ByteArray) -> Unit,
+        clientIp: ByteArray,
+        serverIp: ByteArray,
+        clientPort: Int,
+        serverPort: Int,
+        seq: Long,
+        ack: Long,
+        fakePayload: ByteArray,
+        fakeTtl: Int
+    ) {
+        try {
+            // От имени клиента к серверу (исходящий fake) — DPI видит «неправильный» ClientHello.
+            val pkt = PacketUtils.buildIpTcpPacket(
+                srcIp = clientIp, dstIp = serverIp,
+                srcPort = clientPort, dstPort = serverPort,
+                seq = seq,
+                ack = ack,
+                flags = PacketUtils.FLAG_PSH or PacketUtils.FLAG_ACK,
+                payload = fakePayload,
+                ttl = fakeTtl
+            )
+            writeTunSafe(writeTun, pkt)
+        } catch (e: Exception) {
+            onLog("[DPI] fake-TUN send error: ${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    private suspend fun writeQueueLoop(
+        session: TcpSession,
+        srcIp: ByteArray,
+        dstIp: ByteArray,
+        srcPort: Int,
+        dstPort: Int,
+        writeTun: (ByteArray) -> Unit
+    ) {
         var waited = 0L
         while (session.realSocket == null &&
             !session.closed.get() &&
@@ -310,7 +362,6 @@ class TcpProxyHandler(
             onLog("[TCP] writeQueueLoop: getOutputStream failed ${session.key.dstIp}:${session.key.dstPort} - ${e.message}")
             return
         }
-        val bypass = DpiBypass(strategy)
 
         try {
             while (!session.closed.get() && currentCoroutineContext().isActive) {
@@ -372,7 +423,37 @@ class TcpProxyHandler(
                             session.pendingClientHelloBytes = 0
                         }
                         onLog("[TCP] apply-DPI full-CH=${fullHello.size} first=0x${(fullHello[0].toInt() and 0xFF).toString(16)}")
-                        bypass.applyOnConnect(sock, fullHello, out) { onLog(it) }
+
+                        val clientSeqAtSend: Long
+                        val serverAck: Long
+                        synchronized(session.lock) {
+                            clientSeqAtSend = session.clientSeq - fullHello.size  // seq самого ClientHello
+                            serverAck = session.serverSeqAcked
+                        }
+
+                        // 1) FAKE через TUN (если стратегия требует) — с тем же seq, TTL=fakeTtl.
+                        if (strategy.dpiDesync.contains(DesyncMethod.FAKE)) {
+                            val sni = extractSni(fullHello)
+                            val fakePayload = if (sni != null) {
+                                FakePackets.buildTlsClientHello(sni, randomize = strategy.fakeTlsMod == com.zapret.droid.strategies.FakeTlsMod.RND)
+                            } else {
+                                FakePackets.buildTlsClientHello(strategy.fakeTlsSni, randomize = strategy.fakeTlsMod == com.zapret.droid.strategies.FakeTlsMod.RND)
+                            }
+                            onLog("[DPI] fake-TUN: sni=${sni ?: strategy.fakeTlsSni} size=${fakePayload.size} ttl=${strategy.fakeTtl} repeats=${strategy.dpiDesyncRepeats}")
+                            repeat(strategy.dpiDesyncRepeats) {
+                                sendFakeTun(
+                                    writeTun, srcIp, dstIp, srcPort, dstPort,
+                                    seq = clientSeqAtSend,
+                                    ack = serverAck,
+                                    fakePayload = fakePayload,
+                                    fakeTtl = strategy.fakeTtl
+                                )
+                            }
+                        }
+
+                        // 2) Реальный ClientHello — через сокет, без fake в OutputStream.
+                        //    Split — безопасен (не сдвигает seq реального потока).
+                        DpiBypass(strategy).applyOnConnect(sock, fullHello, out) { onLog(it) }
                     } else {
                         out.write(fullHello); out.flush()
                     }
@@ -485,7 +566,7 @@ class TcpProxyHandler(
 
                 onLog("[TCP] connect OK ${key.srcIp}:${key.srcPort} -> ${key.dstIp}:${key.dstPort}")
 
-                session.txJob = launch { writeQueueLoop(session) }
+                session.txJob = launch { writeQueueLoop(session, srcIp, dstIp, srcPort, dstPort, writeTun) }
                 session.rxJob = launch { forwardServerToClient(session, srcIp, dstIp, srcPort, dstPort, writeTun) }
                 session.rtxJob = launch { retransmitLoop(session, srcIp, dstIp, srcPort, dstPort, writeTun) }
             } catch (e: Exception) {
