@@ -9,20 +9,6 @@ import java.net.Socket
 
 class DpiBypass(private val strategy: Strategy) {
 
-    /**
-     * Применяет DPI-обход к первому пакету клиента (обычно TLS ClientHello).
-     *
-     * ВАЖНО:
-     *  - Реальные пакеты к серверу шлём через java.net.Socket, который НЕ даёт
-     *    контроля над TCP seq / IP ID. BADSEQ и ipIdZero физически не реализуемы
-     *    в socket-режиме — no-op с логом.
-     *  - MULTIDISORDER и FAKEDSPLIT реализованы как SPLIT, а не как перестановка
-     *    фрагментов: disorder на уровне OutputStream ломает TLS (сервер не парсит
-     *    record без 0x16 в начале и не собирает ClientHello из переставленных кусков).
-     *  - Fake-пакеты шлём в ТОТ ЖЕ сокет только если fakeTtl <= 3 и TTL реально
-     *    выставился. Иначе fake долетают до сервера (GGC ближе 8 хопов) и ломают
-     *    handshake → ERR_SSL_VERSION_OR_CIPHER_MISMATCH.
-     */
     fun applyOnConnect(socket: Socket, clientData: ByteArray, out: OutputStream, log: (String) -> Unit = {}) {
         socket.tcpNoDelay = true
 
@@ -40,7 +26,6 @@ class DpiBypass(private val strategy: Strategy) {
                 sendSplit(out, clientData, 1)
 
             methods.contains(DesyncMethod.MULTIDISORDER) ->
-                // FIX: disorder → split. Перестановка фрагментов ломает TLS.
                 sendSplit(out, clientData, getSplitPosition(clientData, strategy.splitPos))
 
             methods.contains(DesyncMethod.HOSTFAKESPLIT) ->
@@ -53,7 +38,6 @@ class DpiBypass(private val strategy: Strategy) {
 
             methods.contains(DesyncMethod.FAKE) && methods.contains(DesyncMethod.FAKEDSPLIT) -> {
                 sendFakePackets(socket, out, log)
-                // FIX: FAKEDSPLIT = fake + SPLIT, а не disorder.
                 sendSplit(out, clientData, getSplitPosition(clientData, strategy.splitPos))
             }
 
@@ -73,11 +57,6 @@ class DpiBypass(private val strategy: Strategy) {
         }
     }
 
-    /**
-     * Отправляет UDP payload с DPI-обходом.
-     * @return true если fake отправлены (или не требовались), false если fake нужен,
-     *         но TTL выставить не удалось — fake НЕ отправлялись.
-     */
     fun applyOnUdpSend(socket: DatagramSocket, realDst: InetSocketAddress, payload: ByteArray): Boolean {
         var fakeSent = true
 
@@ -101,7 +80,6 @@ class DpiBypass(private val strategy: Strategy) {
         return fakeSent
     }
 
-    /** @return true если TTL успешно выставлен. */
     private fun setTtl(socket: Socket, ttl: Int): Boolean {
         return try {
             val implField = Socket::class.java.getDeclaredField("impl")
@@ -115,7 +93,6 @@ class DpiBypass(private val strategy: Strategy) {
         }
     }
 
-    /** @return true если TTL успешно выставлен. */
     private fun setUdpTtl(socket: DatagramSocket, ttl: Int): Boolean {
         return try {
             val implField = DatagramSocket::class.java.getDeclaredField("impl")
@@ -131,12 +108,6 @@ class DpiBypass(private val strategy: Strategy) {
         }
     }
 
-    /**
-     * FIX: fake в тот же сокет — рискованно.
-     *  - Если fakeTtl > 3 — не шлём (GGC/edge ближе 8 хопов, fake долетит до сервера).
-     *  - Если setTtl не сработал — не шлём.
-     * Лучше без fake, чем сломанный TLS-хендшейк.
-     */
     private fun sendFakePackets(socket: Socket, out: OutputStream, log: (String) -> Unit) {
         if (strategy.fakeTtl > 3) {
             log("[DPI] fakeTtl=${strategy.fakeTtl} too high for same-socket fake — fake skipped")
@@ -156,9 +127,6 @@ class DpiBypass(private val strategy: Strategy) {
         setTtl(socket, 64)
     }
 
-    /**
-     * Обычный split: оба куска с TTL=64 (реальные данные).
-     */
     private fun sendSplit(out: OutputStream, data: ByteArray, splitAt: Int) {
         if (data.size < 2) {
             out.write(data); out.flush(); return
@@ -172,7 +140,6 @@ class DpiBypass(private val strategy: Strategy) {
     }
 
     private fun sendSplitWithSeqovl(socket: Socket, out: OutputStream, data: ByteArray, splitAt: Int) {
-        // fake-префикс (короткий) — только если TTL реально выставился и невелик.
         if (strategy.fakeTtl <= 3 && setTtl(socket, strategy.fakeTtl)) {
             try {
                 val fakeChunk = getFakeTcpData().copyOf(splitAt.coerceAtLeast(1))
