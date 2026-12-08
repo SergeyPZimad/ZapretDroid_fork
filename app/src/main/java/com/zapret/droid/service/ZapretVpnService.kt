@@ -17,6 +17,9 @@ import com.zapret.droid.strategies.StrategyPresets
 import kotlinx.coroutines.*
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.currentCoroutineContext
@@ -37,7 +40,9 @@ class ZapretVpnService : VpnService() {
         @Volatile var currentStrategyId: String = ""
             private set
 
-        val logBuffer = ArrayDeque<String>(500)
+        // FIX: расширили буфер и пишем в него ВСЁ (даже если UI-колбэк throttle'ится).
+        private const val LOG_BUFFER_MAX = 5000
+        val logBuffer = ArrayDeque<String>(LOG_BUFFER_MAX)
         @Volatile var onStateChanged: ((Boolean) -> Unit)? = null
         @Volatile var onLogUpdate: ((String) -> Unit)? = null
 
@@ -47,14 +52,29 @@ class ZapretVpnService : VpnService() {
         fun log(msg: String) {
             synchronized(logBuffer) {
                 logBuffer.addLast(msg)
-                if (logBuffer.size > 500) logBuffer.removeFirst()
+                if (logBuffer.size > LOG_BUFFER_MAX) logBuffer.removeFirst()
             }
+            // UI-колбэк — с throttle, чтобы RecyclerView не захлёбывался.
             val now = System.currentTimeMillis()
             val prev = lastLogUpdate.get()
             if (now - prev >= LOG_UPDATE_MIN_INTERVAL_MS &&
                 lastLogUpdate.compareAndSet(prev, now)
             ) {
                 onLogUpdate?.invoke(msg)
+            }
+        }
+
+        /** Снимок всего буфера (для экспорта). */
+        fun snapshotLogs(): List<String> {
+            synchronized(logBuffer) {
+                return logBuffer.toList()
+            }
+        }
+
+        /** Очистить буфер (например, перед воспроизведением бага). */
+        fun clearLogs() {
+            synchronized(logBuffer) {
+                logBuffer.clear()
             }
         }
 
@@ -100,7 +120,11 @@ class ZapretVpnService : VpnService() {
         startForeground(NOTIFICATION_ID, buildNotification(strategy.name))
 
         val ourAppInVpn = false
+        log("===== START ${nowStr()} =====")
+        log("strategy=${strategy.id} (${strategy.name})")
         log("ourAppInVpn=$ourAppInVpn selectedApps=${selectedApps.size}")
+        log("tcpPorts=${strategy.tcpPorts.joinToString()} udpPorts=${strategy.udpPorts.joinToString()}")
+        log("dpiDesync=${strategy.dpiDesync.joinToString()} fakeTtl=${strategy.fakeTtl} splitPos=${strategy.splitPos} repeats=${strategy.dpiDesyncRepeats}")
 
         val builder = Builder()
             .setSession("ZapretDroid")
@@ -148,8 +172,6 @@ class ZapretVpnService : VpnService() {
         }
 
         log("ZapretDroid started — strategy: ${strategy.name}")
-        log("TCP ports: ${strategy.tcpPorts.joinToString()}")
-        log("UDP ports: ${strategy.udpPorts.joinToString()}")
 
         tunnelJob = scope.launch { runTunnel() }
         cleanupJob = scope.launch {
@@ -217,6 +239,7 @@ class ZapretVpnService : VpnService() {
 
     private fun stopVpn() {
         if (!isRunning && vpnInterface == null) return
+        log("===== STOP ${nowStr()} =====")
         tunClosed = true
         currentStrategyId = ""
         setRunning(false)
@@ -324,4 +347,7 @@ class ZapretVpnService : VpnService() {
         }
         return sb.toString()
     }
+
+    private fun nowStr(): String =
+        SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
 }
