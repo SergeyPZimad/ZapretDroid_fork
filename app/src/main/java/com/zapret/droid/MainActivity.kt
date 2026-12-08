@@ -2,12 +2,14 @@ package com.zapret.droid
 
 import android.content.Intent
 import android.content.SharedPreferences
+import android.net.Uri
 import android.net.VpnService
 import android.os.Bundle
 import android.view.View
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
@@ -18,6 +20,10 @@ import com.zapret.droid.strategies.StrategyPresets
 import com.zapret.droid.ui.AppSelectActivity
 import com.zapret.droid.ui.LogAdapter
 import com.zapret.droid.ui.StrategyAdapter
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
@@ -28,6 +34,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnToggle: MaterialButton
     private lateinit var btnTelegramConnect: MaterialButton
     private lateinit var btnSelectApps: MaterialButton
+    private lateinit var btnExportLogs: MaterialButton
     private lateinit var tvStatus: TextView
     private lateinit var tvSelectedApps: TextView
     private lateinit var switchTelegram: SwitchMaterial
@@ -38,7 +45,6 @@ class MainActivity : AppCompatActivity() {
 
     private var selectedStrategy: Strategy = StrategyPresets.GENERAL
 
-    // FIX: защита от обновления UI после onDestroy.
     @Volatile private var uiAlive = true
 
     private val vpnPermissionLauncher = registerForActivityResult(
@@ -68,23 +74,14 @@ class MainActivity : AppCompatActivity() {
         updateStatusUi()
 
         ZapretVpnService.onStateChanged = { running ->
-            runOnUiThread {
-                if (uiAlive) updateStatusUi()
-            }
+            runOnUiThread { if (uiAlive) updateStatusUi() }
         }
 
         ZapretVpnService.onLogUpdate = { msg ->
             runOnUiThread {
                 if (!uiAlive) return@runOnUiThread
-                // FIX: addLog сам батчит notifyDataSetChanged (см. LogAdapter),
-                // но всё равно проверяем uiAlive на случай гонки с onDestroy.
                 logAdapter.addLog(msg)
-                // scrollToPosition(0) на каждом сообщении — тоже лишняя нагрузка,
-                // и при большом потоке может дёргаться. Прокручиваем только если
-                // список не пуст.
-                if (logAdapter.itemCount > 0) {
-                    rvLogs.scrollToPosition(0)
-                }
+                if (logAdapter.itemCount > 0) rvLogs.scrollToPosition(0)
             }
         }
     }
@@ -93,6 +90,7 @@ class MainActivity : AppCompatActivity() {
         btnToggle = findViewById(R.id.btnToggle)
         btnTelegramConnect = findViewById(R.id.btnTelegramConnect)
         btnSelectApps = findViewById(R.id.btnSelectApps)
+        btnExportLogs = findViewById(R.id.btnExportLogs)
         tvStatus = findViewById(R.id.tvStatus)
         tvSelectedApps = findViewById(R.id.tvSelectedApps)
         switchTelegram = findViewById(R.id.switchTelegram)
@@ -125,17 +123,13 @@ class MainActivity : AppCompatActivity() {
         rvLogs.adapter = logAdapter
 
         if (ZapretVpnService.logBuffer.isNotEmpty()) {
-            logAdapter.setLogs(ZapretVpnService.logBuffer.toList().reversed())
+            logAdapter.setLogs(ZapretVpnService.snapshotLogs().reversed())
         }
     }
 
     private fun setupClickListeners() {
         btnToggle.setOnClickListener {
-            if (ZapretVpnService.isRunning) {
-                stopVpnService()
-            } else {
-                requestVpnPermission()
-            }
+            if (ZapretVpnService.isRunning) stopVpnService() else requestVpnPermission()
         }
 
         switchTelegram.setOnCheckedChangeListener { _, checked ->
@@ -143,9 +137,7 @@ class MainActivity : AppCompatActivity() {
             updateStatusUi()
         }
 
-        btnTelegramConnect.setOnClickListener {
-            openTelegramProxy()
-        }
+        btnTelegramConnect.setOnClickListener { openTelegramProxy() }
 
         btnSelectApps.setOnClickListener {
             appSelectLauncher.launch(Intent(this, AppSelectActivity::class.java))
@@ -153,6 +145,53 @@ class MainActivity : AppCompatActivity() {
 
         switchAutostart.setOnCheckedChangeListener { _, checked ->
             prefs.edit().putBoolean("autostart", checked).apply()
+        }
+
+        btnExportLogs.setOnClickListener { exportLogs() }
+    }
+
+    /** Экспорт всех логов в файл + Share-шит. */
+    private fun exportLogs() {
+        try {
+            val logs = ZapretVpnService.snapshotLogs()
+            if (logs.isEmpty()) {
+                Toast.makeText(this, "Логов нет", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val dir = getExternalFilesDir("logs") ?: filesDir
+            if (!dir.exists()) dir.mkdirs()
+            val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val file = File(dir, "zapret_$ts.log")
+
+            val sb = StringBuilder()
+            sb.append("# ZapretDroid log export\n")
+            sb.append("# generated: ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())}\n")
+            sb.append("# strategy: ${ZapretVpnService.currentStrategyId}\n")
+            sb.append("# running: ${ZapretVpnService.isRunning}\n")
+            sb.append("# lines: ${logs.size}\n")
+            sb.append("------------------------------------------------------------\n")
+            for (line in logs) {
+                sb.append(line).append('\n')
+            }
+            file.writeText(sb.toString())
+
+            val uri: Uri = FileProvider.getUriForFile(
+                this,
+                "$packageName.fileprovider",
+                file
+            )
+
+            val share = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, "ZapretDroid logs $ts")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(share, "Отправить лог"))
+
+            Toast.makeText(this, "Сохранено: ${file.absolutePath}", Toast.LENGTH_LONG).show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "Ошибка экспорта: ${e.message}", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -167,11 +206,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun requestVpnPermission() {
         val intent = VpnService.prepare(this)
-        if (intent != null) {
-            vpnPermissionLauncher.launch(intent)
-        } else {
-            startVpnService()
-        }
+        if (intent != null) vpnPermissionLauncher.launch(intent) else startVpnService()
     }
 
     private fun startVpnService() {
@@ -181,10 +216,7 @@ class MainActivity : AppCompatActivity() {
             action = ZapretVpnService.ACTION_START
             putExtra(ZapretVpnService.EXTRA_STRATEGY_ID, selectedStrategy.id)
             putExtra(ZapretVpnService.EXTRA_TELEGRAM_ENABLED, switchTelegram.isChecked)
-            putStringArrayListExtra(
-                ZapretVpnService.EXTRA_SELECTED_APPS,
-                ArrayList(selectedApps)
-            )
+            putStringArrayListExtra(ZapretVpnService.EXTRA_SELECTED_APPS, ArrayList(selectedApps))
         }
         startForegroundService(intent)
     }
@@ -206,8 +238,7 @@ class MainActivity : AppCompatActivity() {
         )
         rvStrategies.alpha = if (running) 0.5f else 1.0f
         rvStrategies.isEnabled = !running
-        btnTelegramConnect.visibility = if (running && switchTelegram.isChecked)
-            View.VISIBLE else View.GONE
+        btnTelegramConnect.visibility = if (running && switchTelegram.isChecked) View.VISIBLE else View.GONE
         btnSelectApps.isEnabled = !running
         btnSelectApps.alpha = if (running) 0.5f else 1.0f
     }
@@ -215,10 +246,10 @@ class MainActivity : AppCompatActivity() {
     private fun openTelegramProxy() {
         val deepLink = "tg://proxy?server=127.0.0.1&port=1443&secret="
         try {
-            startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(deepLink)))
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(deepLink)))
         } catch (_: Exception) {
             startActivity(Intent(Intent.ACTION_VIEW,
-                android.net.Uri.parse("https://t.me/proxy?server=127.0.0.1&port=1443&secret=")))
+                Uri.parse("https://t.me/proxy?server=127.0.0.1&port=1443&secret=")))
         }
     }
 
@@ -229,15 +260,7 @@ class MainActivity : AppCompatActivity() {
         updateStatusUi()
     }
 
-    override fun onPause() {
-        super.onPause()
-        // FIX: не отписываемся, но помечаем, что UI не активен —
-        // чтобы runOnUiThread из колбэка не дёргал RecyclerView.
-        // (Активность может вернуться в onResume — снова uiAlive = true.)
-    }
-
     override fun onDestroy() {
-        // FIX: сначала отписываемся и гасим флаг, потом super.onDestroy().
         uiAlive = false
         ZapretVpnService.onStateChanged = null
         ZapretVpnService.onLogUpdate = null
